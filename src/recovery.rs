@@ -1,0 +1,587 @@
+//! 工业级救灾码生成与自检。
+//!
+//! 支持三种格式：
+//!
+//! | 格式 | 熵 | 校验 | 示例 |
+//! |---|---|---|---|
+//! | BIP-39 英文 24 词 | 256-bit | SHA-256 首字节 | `abandon ability able ...` |
+//! | BIP-39 中文 24 字 | 256-bit | SHA-256 首字节 | `的 一 是 在 ...` |
+//! | FileVault 短码 | 115-bit | Crockford Base32 加权模 32 | `ABCD-1234-EFGH-...` |
+//!
+//! BIP-39 的两种格式共用同一套 11-bit 分词方案：256-bit 熵 + 8-bit 校验和
+//! = 264 bit，恰好切成 24 段。校验和让抄错、漏词、顺序颠倒都能被当场拒绝，
+//! 而不是等到用错误恢复码去解 DEK 时才失败。
+
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+
+use crate::bip39_chinese_words::WORDS as CHINESE_WORDS;
+use crate::bip39_words::WORDS as ENGLISH_WORDS;
+use crate::error::{Result, VaultError};
+
+/// BIP-39 词表长度。2048 = 2^11，故每词恰好承载 11 bit。
+const WORDLIST_LEN: usize = 2048;
+/// 24 词 × 11 bit = 264 bit = 32 字节熵 + 1 字节校验和。
+const BIP39_WORD_COUNT: usize = 24;
+const ENTROPY_BYTES: usize = 32;
+
+/// Crockford Base32 字符集，排除易混淆的 `I` `L` `O` `U`。
+const CROCKFORD_BASE32: [char; 32] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+    'J', 'K', 'M', 'N', 'P', 'Q', 'R', 'S', 'T', 'V', 'W', 'X', 'Y', 'Z',
+];
+
+/// FileVault 短码的字符数（不含分隔符）。
+const FILEVAULT_CHAR_COUNT: usize = 24;
+/// 前 23 位承载熵，第 24 位是校验符。
+const FILEVAULT_ENTROPY_CHARS: usize = 23;
+/// 输出按 4 字符一组用 `-` 分隔。
+const FILEVAULT_GROUP_SIZE: usize = 4;
+
+/// 救灾码生成与校验入口。
+pub struct RecoveryKey;
+
+impl RecoveryKey {
+    // ------------------------------------------------------------------
+    // BIP-39 英文
+    // ------------------------------------------------------------------
+
+    /// 生成 BIP-39 官方英文 24 词救灾码（空格分隔）。
+    ///
+    /// 256-bit 熵 + 8-bit SHA-256 校验和，与比特币生态的助记词完全兼容。
+    pub fn generate_bip39_24_words() -> String {
+        let mut entropy = [0u8; ENTROPY_BYTES];
+        rand::thread_rng().fill_bytes(&mut entropy);
+        let indices = Self::entropy_to_indices(&entropy);
+        Self::indices_to_words(&indices, &ENGLISH_WORDS)
+    }
+
+    /// 校验英文 24 词救灾码的词表合法性与校验和。
+    ///
+    /// 输入会被规范化：转小写并压缩多余空白，因此大小写与换行不影响结果。
+    pub fn validate_bip39_24_words(phrase: &str) -> Result<()> {
+        let normalized = Self::normalize(phrase);
+        let words: Vec<&str> = normalized.split(' ').collect();
+
+        if words.len() != BIP39_WORD_COUNT {
+            return Err(VaultError::InvalidRecoveryKey(format!(
+                "英文助记词必须恰好为 {} 个单词，当前检测到 {} 个",
+                BIP39_WORD_COUNT,
+                words.len()
+            )));
+        }
+
+        let indices = Self::words_to_indices(&words, &ENGLISH_WORDS, "英文")?;
+        Self::verify_bip39_checksum(&indices)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // BIP-39 中文
+    // ------------------------------------------------------------------
+
+    /// 生成 BIP-39 官方简体中文 24 字救灾码（空格分隔）。
+    ///
+    /// 与英文版共用同一套熵与校验和方案，仅词表不同。
+    pub fn generate_bip39_chinese_24() -> String {
+        let mut entropy = [0u8; ENTROPY_BYTES];
+        rand::thread_rng().fill_bytes(&mut entropy);
+        let indices = Self::entropy_to_indices(&entropy);
+        Self::indices_to_words(&indices, &CHINESE_WORDS)
+    }
+
+    /// 生成无空格连写的 24 汉字救灾码，适合一口气输入。
+    pub fn generate_bip39_chinese_24_compact() -> String {
+        Self::generate_bip39_chinese_24().replace(' ', "")
+    }
+
+    /// 校验中文 24 字救灾码。
+    ///
+    /// 同时兼容空格分隔（`的 一 是`）与连写（`的是在`）两种输入。
+    pub fn validate_bip39_chinese_24(phrase: &str) -> Result<()> {
+        let chars: Vec<char> = phrase.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if chars.len() != BIP39_WORD_COUNT {
+            return Err(VaultError::InvalidRecoveryKey(format!(
+                "中文助记词必须恰好为 {} 个汉字，当前检测到 {} 字",
+                BIP39_WORD_COUNT,
+                chars.len()
+            )));
+        }
+
+        let mut indices = [0u16; BIP39_WORD_COUNT];
+        for (i, &c) in chars.iter().enumerate() {
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            let pos = CHINESE_WORDS
+                .iter()
+                .position(|w| *w == s)
+                .ok_or_else(|| {
+                    VaultError::InvalidRecoveryKey(format!(
+                        "第 {} 个汉字 '{}' 不在标准 2048 字词表中",
+                        i + 1,
+                        c
+                    ))
+                })?;
+            indices[i] = pos as u16;
+        }
+
+        Self::verify_bip39_checksum(&indices)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // FileVault 短码
+    // ------------------------------------------------------------------
+
+    /// 生成 Apple FileVault / 1Password 风格的短格式救灾码。
+    ///
+    /// 形如 `ABCD-1234-EFGH-JKMN-PQRS-TWXY`：前 23 位为 Crockford Base32 熵，
+    /// 第 24 位是加权模 32 校验符，能捕获单字手误与相邻字符错位。
+    pub fn generate_filevault_key() -> String {
+        let mut raw = [0u8; 15];
+        rand::thread_rng().fill_bytes(&mut raw);
+
+        let mut chars: Vec<char> = Vec::with_capacity(FILEVAULT_CHAR_COUNT);
+        let mut bit_buf: u64 = 0;
+        let mut bits_in_buf: u32 = 0;
+        let mut byte_idx = 0;
+
+        while chars.len() < FILEVAULT_ENTROPY_CHARS {
+            while bits_in_buf < 5 && byte_idx < raw.len() {
+                bit_buf = (bit_buf << 8) | raw[byte_idx] as u64;
+                bits_in_buf += 8;
+                byte_idx += 1;
+            }
+            let val = ((bit_buf >> (bits_in_buf - 5)) & 0x1f) as usize;
+            bits_in_buf -= 5;
+            chars.push(CROCKFORD_BASE32[val]);
+        }
+
+        let checksum = Self::crockford_checksum(&chars);
+        chars.push(CROCKFORD_BASE32[checksum]);
+
+        Self::format_filevault(&chars)
+    }
+
+    /// 校验 FileVault 短码的字符集与加权校验位。
+    ///
+    /// 分隔符与大小写会被忽略，因此 `abcd-1234` 与 `ABCD-1234` 等价。
+    pub fn validate_filevault_key(key: &str) -> Result<()> {
+        let clean: Vec<char> = key
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+
+        if clean.len() != FILEVAULT_CHAR_COUNT {
+            return Err(VaultError::InvalidRecoveryKey(format!(
+                "格式化救灾码必须包含 {} 位字符，当前检测到 {} 位",
+                FILEVAULT_CHAR_COUNT,
+                clean.len()
+            )));
+        }
+
+        let mut values = Vec::with_capacity(FILEVAULT_CHAR_COUNT);
+        for &c in &clean {
+            let v = Self::crockford_char_value(c).ok_or_else(|| {
+                VaultError::InvalidRecoveryKey(format!(
+                    "字符 '{}' 不属于合法的 Crockford Base32 字符集",
+                    c
+                ))
+            })?;
+            values.push(v);
+        }
+
+        let expected = Self::crockford_checksum_values(&values[..FILEVAULT_ENTROPY_CHARS]);
+        if values[FILEVAULT_CHAR_COUNT - 1] != expected {
+            return Err(VaultError::InvalidRecoveryKey(
+                "救灾码校验位错误，请核对是否抄写错误".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // 内部工具
+    // ------------------------------------------------------------------
+
+    /// 规范化助记词：转小写并压缩多余空白。
+    pub fn normalize(phrase: &str) -> String {
+        phrase
+            .split_whitespace()
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// 把 32 字节熵连同 SHA-256 校验和切成 24 个 11-bit 索引。
+    fn entropy_to_indices(entropy: &[u8; ENTROPY_BYTES]) -> [u16; BIP39_WORD_COUNT] {
+        let checksum = Self::sha256(entropy)[0];
+
+        // 264 bit = 33 字节：前 32 字节是熵，末字节承载校验和。
+        let mut bits = [0u8; ENTROPY_BYTES + 1];
+        bits[..ENTROPY_BYTES].copy_from_slice(entropy);
+        bits[ENTROPY_BYTES] = checksum;
+
+        let mut indices = [0u16; BIP39_WORD_COUNT];
+        for i in 0..BIP39_WORD_COUNT {
+            let bit_offset = i * 11;
+            let byte_idx = bit_offset / 8;
+            let bit_in_byte = bit_offset % 8;
+
+            let b0 = bits[byte_idx] as u32;
+            let b1 = bits[byte_idx + 1] as u32;
+            let b2 = if byte_idx + 2 <= ENTROPY_BYTES {
+                bits[byte_idx + 2] as u32
+            } else {
+                0
+            };
+
+            let combined = (b0 << 16) | (b1 << 8) | b2;
+            let shift = 24 - 11 - bit_in_byte;
+            indices[i] = ((combined >> shift) & 0x7ff) as u16;
+        }
+        indices
+    }
+
+    /// 把 24 个索引还原成 32 字节熵与校验和，并验证校验和。
+    fn verify_bip39_checksum(indices: &[u16; BIP39_WORD_COUNT]) -> Result<()> {
+        let mut bits = [0u8; ENTROPY_BYTES + 1];
+        for (i, &idx) in indices.iter().enumerate() {
+            if idx as usize >= WORDLIST_LEN {
+                return Err(VaultError::InvalidRecoveryKey(format!(
+                    "第 {} 个词的编码 {} 超出词表范围",
+                    i + 1,
+                    idx
+                )));
+            }
+            let bit_offset = i * 11;
+            for b in 0..11 {
+                let bit = (idx >> (10 - b)) & 1;
+                let target = bit_offset + b;
+                bits[target / 8] |= (bit as u8) << (7 - target % 8);
+            }
+        }
+
+        let expected = bits[ENTROPY_BYTES];
+        let calculated = Self::sha256(&bits[..ENTROPY_BYTES])[0];
+        if expected != calculated {
+            return Err(VaultError::InvalidRecoveryKey(
+                "救灾码校验和不匹配：输入有误或词语顺序颠倒".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn indices_to_words(
+        indices: &[u16; BIP39_WORD_COUNT],
+        wordlist: &[&str; WORDLIST_LEN],
+    ) -> String {
+        indices
+            .iter()
+            .map(|&i| wordlist[i as usize])
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn words_to_indices(
+        words: &[&str],
+        wordlist: &[&str; WORDLIST_LEN],
+        label: &str,
+    ) -> Result<[u16; BIP39_WORD_COUNT]> {
+        let mut indices = [0u16; BIP39_WORD_COUNT];
+        for (i, w) in words.iter().enumerate() {
+            let pos = wordlist
+                .iter()
+                .position(|candidate| candidate == w)
+                .ok_or_else(|| {
+                    VaultError::InvalidRecoveryKey(format!(
+                        "第 {} 个{}单词 '{}' 不在标准 2048 词表中",
+                        i + 1,
+                        label,
+                        w
+                    ))
+                })?;
+            indices[i] = pos as u16;
+        }
+        Ok(indices)
+    }
+
+    fn format_filevault(chars: &[char]) -> String {
+        chars
+            .chunks(FILEVAULT_GROUP_SIZE)
+            .map(|g| g.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+
+    fn crockford_checksum(chars: &[char]) -> usize {
+        let values: Vec<usize> = chars.iter().filter_map(|&c| Self::crockford_char_value(c)).collect();
+        Self::crockford_checksum_values(&values)
+    }
+
+    /// 加权模 32 校验：第 i 位权重为 i+1。
+    fn crockford_checksum_values(values: &[usize]) -> usize {
+        values
+            .iter()
+            .enumerate()
+            .fold(0usize, |acc, (i, &v)| (acc + v * (i + 1)) % 32)
+    }
+
+    /// Crockford Base32 字符取值，容忍常见混淆字符（`O`→0，`I`/`L`→1）。
+    fn crockford_char_value(c: char) -> Option<usize> {
+        match c.to_ascii_uppercase() {
+            '0' | 'O' => Some(0),
+            '1' | 'I' | 'L' => Some(1),
+            '2' => Some(2),
+            '3' => Some(3),
+            '4' => Some(4),
+            '5' => Some(5),
+            '6' => Some(6),
+            '7' => Some(7),
+            '8' => Some(8),
+            '9' => Some(9),
+            'A' => Some(10),
+            'B' => Some(11),
+            'C' => Some(12),
+            'D' => Some(13),
+            'E' => Some(14),
+            'F' => Some(15),
+            'G' => Some(16),
+            'H' => Some(17),
+            'J' => Some(18),
+            'K' => Some(19),
+            'M' => Some(20),
+            'N' => Some(21),
+            'P' => Some(22),
+            'Q' => Some(23),
+            'R' => Some(24),
+            'S' => Some(25),
+            'T' => Some(26),
+            'V' => Some(27),
+            'W' => Some(28),
+            'X' => Some(29),
+            'Y' => Some(30),
+            'Z' => Some(31),
+            _ => None,
+        }
+    }
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        hasher.finalize().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NIST 标准 SHA-256 测试向量，确保校验和算法本身没写错。
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            RecoveryKey::sha256(b""),
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99,
+                0x6f, 0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95,
+                0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+            ]
+        );
+        assert_eq!(
+            RecoveryKey::sha256(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d,
+                0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10,
+                0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+    }
+
+    #[test]
+    fn wordlists_are_official_size_and_bounds() {
+        assert_eq!(ENGLISH_WORDS.len(), WORDLIST_LEN);
+        assert_eq!(CHINESE_WORDS.len(), WORDLIST_LEN);
+        assert_eq!(ENGLISH_WORDS[0], "abandon");
+        assert_eq!(ENGLISH_WORDS[WORDLIST_LEN - 1], "zoo");
+        assert_eq!(CHINESE_WORDS[0], "的");
+        assert_eq!(CHINESE_WORDS[WORDLIST_LEN - 1], "歇");
+    }
+
+    #[test]
+    fn english_24_words_has_exactly_24_entries() {
+        let phrase = RecoveryKey::generate_bip39_24_words();
+        assert_eq!(phrase.split(' ').count(), BIP39_WORD_COUNT);
+        RecoveryKey::validate_bip39_24_words(&phrase).expect("生成的救灾码必须自校验通过");
+    }
+
+    #[test]
+    fn english_validation_is_case_and_whitespace_insensitive() {
+        let phrase = RecoveryKey::generate_bip39_24_words();
+        let upper = phrase.to_uppercase();
+        let padded = format!("  {}  ", phrase.replace(' ', "   "));
+        RecoveryKey::validate_bip39_24_words(&upper).expect("大写必须通过");
+        RecoveryKey::validate_bip39_24_words(&padded).expect("多余空白必须通过");
+    }
+
+    #[test]
+    fn english_rejects_one_wrong_word() {
+        let phrase = RecoveryKey::generate_bip39_24_words();
+        let mut mutated: Vec<String> = phrase.split(' ').map(String::from).collect();
+
+        // 换成词表里的另一个合法词——词表校验能过，但校验和必须拦下。
+        let original = mutated[5].clone();
+        mutated[5] = if original == ENGLISH_WORDS[0] {
+            ENGLISH_WORDS[1].to_string()
+        } else {
+            ENGLISH_WORDS[0].to_string()
+        };
+
+        assert!(
+            RecoveryKey::validate_bip39_24_words(&mutated.join(" ")).is_err(),
+            "改一个词必须被校验和拒绝"
+        );
+    }
+
+    #[test]
+    fn english_rejects_wrong_word_count() {
+        let phrase = RecoveryKey::generate_bip39_24_words();
+        let one_short: Vec<&str> = phrase.split(' ').take(23).collect();
+        assert!(RecoveryKey::validate_bip39_24_words(&one_short.join(" ")).is_err());
+
+        let one_extra = format!("{} abandon", phrase);
+        assert!(RecoveryKey::validate_bip39_24_words(&one_extra).is_err());
+    }
+
+    #[test]
+    fn english_rejects_non_wordlist_word() {
+        let phrase = RecoveryKey::generate_bip39_24_words();
+        let mut words: Vec<String> = phrase.split(' ').map(String::from).collect();
+        words[0] = "zzzznotaword".to_string();
+        assert!(RecoveryKey::validate_bip39_24_words(&words.join(" ")).is_err());
+    }
+
+    #[test]
+    fn chinese_24_words_round_trip() {
+        let phrase = RecoveryKey::generate_bip39_chinese_24();
+        assert_eq!(phrase.chars().count(), BIP39_WORD_COUNT);
+        RecoveryKey::validate_bip39_chinese_24(&phrase).expect("生成的中文救灾码必须自校验通过");
+    }
+
+    #[test]
+    fn chinese_accepts_compact_input() {
+        let phrase = RecoveryKey::generate_bip39_chinese_24();
+        let compact = phrase.replace(' ', "");
+        assert_eq!(compact.chars().count(), BIP39_WORD_COUNT);
+        RecoveryKey::validate_bip39_chinese_24(&compact).expect("连写输入必须通过");
+    }
+
+    #[test]
+    fn chinese_compact_generator_produces_valid_phrase() {
+        let compact = RecoveryKey::generate_bip39_chinese_24_compact();
+        assert_eq!(compact.chars().count(), BIP39_WORD_COUNT);
+        assert!(!compact.contains(' '));
+        RecoveryKey::validate_bip39_chinese_24(&compact).expect("连写生成器输出必须合法");
+    }
+
+    #[test]
+    fn chinese_rejects_one_wrong_char() {
+        let phrase = RecoveryKey::generate_bip39_chinese_24();
+        let mut chars: Vec<char> = phrase.chars().collect();
+        let first = CHINESE_WORDS[0].chars().next().unwrap();
+        let alt = CHINESE_WORDS[1].chars().next().unwrap();
+        chars[0] = if chars[0] == first { alt } else { first };
+
+        let joined: String = chars.into_iter().collect();
+        assert!(
+            RecoveryKey::validate_bip39_chinese_24(&joined).is_err(),
+            "改一个字必须被校验和拒绝"
+        );
+    }
+
+    #[test]
+    fn chinese_rejects_wrong_char_count() {
+        let phrase = RecoveryKey::generate_bip39_chinese_24();
+        let one_short: String = phrase.chars().take(23).collect();
+        assert!(RecoveryKey::validate_bip39_chinese_24(&one_short).is_err());
+
+        let one_extra = format!("{}的", phrase);
+        assert!(RecoveryKey::validate_bip39_chinese_24(&one_extra).is_err());
+    }
+
+    #[test]
+    fn filevault_key_has_expected_shape() {
+        let key = RecoveryKey::generate_filevault_key();
+        assert_eq!(key.len(), FILEVAULT_CHAR_COUNT + 5); // 24 字符 + 5 个分隔符
+        assert_eq!(key.matches('-').count(), 5);
+        assert_eq!(key.split('-').count(), 6);
+        for group in key.split('-') {
+            assert_eq!(group.chars().count(), FILEVAULT_GROUP_SIZE);
+        }
+        RecoveryKey::validate_filevault_key(&key).expect("生成的救灾码必须自校验通过");
+    }
+
+    #[test]
+    fn filevault_is_case_insensitive_and_tolerates_separators() {
+        let key = RecoveryKey::generate_filevault_key();
+        RecoveryKey::validate_filevault_key(&key.to_uppercase()).expect("大写必须通过");
+        RecoveryKey::validate_filevault_key(&key.replace('-', "")).expect("无分隔符必须通过");
+    }
+
+    #[test]
+    fn filevault_checksum_catches_single_typo() {
+        let key = RecoveryKey::generate_filevault_key().replace('-', "");
+        let mut chars: Vec<char> = key.chars().collect();
+
+        let first = chars[0];
+        chars[0] = if first == 'A' { 'B' } else { 'A' };
+
+        let mutated: String = chars.into_iter().collect();
+        assert!(
+            RecoveryKey::validate_filevault_key(&mutated).is_err(),
+            "单字手误必须被加权校验捕获"
+        );
+    }
+
+    #[test]
+    fn filevault_rejects_wrong_length() {
+        assert!(RecoveryKey::validate_filevault_key("ABCD-1234").is_err());
+        let key = RecoveryKey::generate_filevault_key().replace('-', "");
+        assert!(RecoveryKey::validate_filevault_key(&key[..23]).is_err());
+    }
+
+    #[test]
+    fn filevault_rejects_non_crockford_chars() {
+        // U 被 Crockford 字符集排除。
+        let bogus = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA".replace('A', "U");
+        assert!(RecoveryKey::validate_filevault_key(&bogus).is_err());
+    }
+
+    #[test]
+    fn normalize_collapses_whitespace_and_lowercases() {
+        assert_eq!(
+            RecoveryKey::normalize("  Abandon   ABILITY\table \n"),
+            "abandon ability able"
+        );
+    }
+
+    #[test]
+    fn entropy_to_indices_is_deterministic() {
+        let entropy = [0x42u8; ENTROPY_BYTES];
+        assert_eq!(
+            RecoveryKey::entropy_to_indices(&entropy),
+            RecoveryKey::entropy_to_indices(&entropy),
+            "相同熵必须产生相同索引"
+        );
+    }
+
+    #[test]
+    fn different_entropy_gives_different_indices() {
+        let a = RecoveryKey::entropy_to_indices(&[0x00u8; ENTROPY_BYTES]);
+        let b = RecoveryKey::entropy_to_indices(&[0x01u8; ENTROPY_BYTES]);
+        assert_ne!(a, b);
+    }
+}

@@ -12,6 +12,8 @@
 //! - **内存敏感信息自动零化**：密钥与解密中间状态由 `zeroize::Zeroizing` 保护，生命周期结束即清零。
 //! - **高度可扩展可测试的硬件安全抽象**：通过 `HardwareProvider` Trait 解耦 macOS Keychain、Windows Hello/DPAPI 与 TPM 2.0，提供极度方便的自动化测试支持。
 
+pub mod bip39_chinese_words;
+pub mod bip39_words;
 pub mod envelope;
 pub mod error;
 #[path = "hardware/mod.rs"]
