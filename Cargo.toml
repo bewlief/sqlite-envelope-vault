@@ -21,7 +21,10 @@ keychain = ["dep:keyring"]
 [dependencies]
 # SQLite 绑定。bundled 会编译内置的 C 版 SQLite amalgamation：
 # 加密层是纯 Rust，但 SQLite 引擎本体不是，见 design.md 的说明修正。
-rusqlite = { version = "0.31", features = ["bundled"] }
+#
+# 版本下限 0.41.0 用于修复 RUSTSEC-2026-0459 / CVE-2026-119375：
+# 0.41.0 起依赖 libsqlite3-sys ^0.39.0，该版本已修补 C 版 SQLite 的漏洞。
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # 系统钥匙串（仅 keychain feature 下编译）
 keyring = { version = "3.6", optional = true }

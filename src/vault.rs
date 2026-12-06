@@ -220,7 +220,9 @@ impl Vault {
 
 /// 注入安全 PRAGMA：封死磁盘日志明文泄露，并规范 4KB 扇区对齐。
 fn apply_security_pragmas(conn: &Connection) -> Result<()> {
-    conn.pragma_update(None, "page_size", PRAGMA_PAGE_SIZE)?;
+    // rusqlite 0.41 起不再为无符号整数实现 ToSql（SQLite 的整数是有符号 64 位），
+    // 页大小是有界正值，转 i64 无溢出风险。
+    conn.pragma_update(None, "page_size", PRAGMA_PAGE_SIZE as i64)?;
     conn.pragma_update(None, "journal_mode", "MEMORY")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
