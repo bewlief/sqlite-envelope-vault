@@ -28,8 +28,11 @@
 [dependencies]
 sqlite_envelope_vault = { path = "path/to/sqlite-envelope-vault" }
 rusqlite = { version = "0.31", features = ["bundled"] }
+```
 
+### 2. 基本用法
 
+```rust
 use std::path::Path;
 use sqlite_envelope_vault::{Vault, RecoveryKey, VaultError};
 
@@ -111,6 +114,7 @@ sqlite-envelope-vault/
 │   ├── envelope.rs          # 4KB 物理信封头布局与 Argon2id / XChaCha20-Poly1305 编解码器
 │   ├── recovery.rs          # 工业级救灾码 (BIP-39 24 词助记词与 FileVault Base32 生成与自检)
 │   ├── bip39_words.rs       # BIP-39 官方英文 2048 词表数据
+│   ├── bip39_chinese_words.rs # BIP-39 官方简体中文 2048 字词表数据
 │   ├── hardware/            # 硬件安全提供商解耦子目录
 │   │   ├── mod.rs           # HardwareProvider Trait 与公共 Hex 工具
 │   │   ├── mac_keychain.rs  # MacKeychainProvider (Apple Keychain / Touch ID)
@@ -294,7 +298,7 @@ LSM-Tree 倒排索引与物理膨胀控制
 SQLite SEE	Pager Codec	RC4 / AES-128 / AES-256	官方出品但商业闭源 ($2000+)
 SQLCipher	Pager Codec	AES-256-CBC + HMAC-SHA512 + PBKDF2	工业事实标准；但仍用 CBC 模式，PBKDF2 易被 GPU 暴破
 SQLite3MultipleCiphers (S3MC)	Pager Codec	ChaCha20-Poly1305 / AES-GCM + Argon2id	功能最强、算法最现代；但 C 源码庞大(30万行)，改密需全量重写
-纯 Rust 自定义 VFS (sqlite_vfs + RustCrypto)	OS VFS 驱动层	自定义 4KB 信封 + Argon2id + ChaCha20-Poly1305	100% 纯 Rust，无 C 依赖；支持单文件信封与秒级改密；不支持原生 WAL
+纯 Rust 自定义 VFS (sqlite_vfs + RustCrypto)	OS VFS 驱动层	自定义 4KB 信封 + Argon2id + ChaCha20-Poly1305	加密层 100% 纯 Rust（SQLite 引擎本体经 `rusqlite` 的 `bundled` 特性编译 C 源码，并非无 C 依赖）；支持单文件信封与秒级改密；不支持原生 WAL
 S3MC 深度分析：为什么无法原生支持信封加密？
 
 格式硬编码：S3MC / SQLCipher 的 Page 1 头部固定只留出 16 字节放 Salt，第 17 字节直接就是密文，容不下多槽位信封数据。
@@ -343,7 +347,7 @@ SQLite 引擎发起 4096 字节倍数的逻辑请求：
 $$ \text{page_index} = \frac{\text{sqlite_offset}}{4096} $$
 
 物理磁盘实际寻址：
-$$ \text{physical_offset} = 4096 + \text{page_index} \times 4124 $$ (其中每个物理页包含：4096 字节密文 + 24 字节 Nonce + 16 字节 Poly1305 Tag = 4124 字节)
+$$ \text{physical_offset} = 4096 + \text{page_index} \times 4136 $$ (其中每个物理页包含：4096 字节密文 + 24 字节 Nonce + 16 字节 Poly1305 Tag = 4136 字节)
 
 页面防对调攻击 (AAD 绑定页码)
 
