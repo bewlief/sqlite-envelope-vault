@@ -401,6 +401,50 @@ mod tests {
         );
     }
 
+    /// 官方 BIP-39 测试向量。
+    ///
+    /// 来源：trezor/python-mnemonic 的 `vectors.json`（BIP-39 事实标准测试集）。
+    /// 这条测试的意义在于**外部锚定**：若本实现从给定熵产出的助记词与官方向量
+    /// 逐词一致，说明熵→助记词的编码真正符合 BIP-39，而不只是内部自洽。
+    /// 自洽的测试无法发现"算法整体写错但自我一致"的情况。
+    #[test]
+    fn matches_official_bip39_vectors() {
+        let vectors: [(&str, &str); 2] = [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                 abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                 abandon abandon abandon art",
+            ),
+            (
+                "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+                "legal winner thank year wave sausage worth useful legal winner thank year wave \
+                 sausage worth useful legal winner thank year wave sausage worth title",
+            ),
+        ];
+
+        for (hex_entropy, expected) in vectors {
+            let mut entropy = [0u8; ENTROPY_BYTES];
+            for (i, byte) in entropy.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex_entropy[i * 2..i * 2 + 2], 16)
+                    .expect("测试向量必须是合法十六进制");
+            }
+
+            let indices = RecoveryKey::entropy_to_indices(&entropy);
+            let produced = RecoveryKey::indices_to_words(&indices, &ENGLISH_WORDS);
+            assert_eq!(
+                produced,
+                expected,
+                "熵 {}… 未产出官方助记词",
+                &hex_entropy[..8]
+            );
+
+            // 反向锚定：官方助记词必须能通过本实现的校验。
+            RecoveryKey::validate_bip39_24_words(expected)
+                .unwrap_or_else(|e| panic!("官方助记词必须通过校验: {}", e));
+        }
+    }
+
     #[test]
     fn wordlists_are_official_size_and_bounds() {
         assert_eq!(ENGLISH_WORDS.len(), WORDLIST_LEN);
