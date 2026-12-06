@@ -20,8 +20,17 @@ pub enum VaultError {
     KeyNotRegistered,
     HardwareError(String),
     HardwareKeyNotFound,
-    HardwareProviderMismatch { expected: u8, actual: u8 },
+    HardwareProviderMismatch {
+        expected: u8,
+        actual: u8,
+    },
     InvalidRecoveryKey(String),
+    /// 4KB 头区的两个代块都无法通过校验：魔数/版本不符，或校验和失配。
+    NoValidHeaderBlock,
+    /// 单个代块的校验和与其内容不符，通常意味着一次未完成的就地写入。
+    HeaderChecksumMismatch,
+    /// 代块 generation 已触及 u32 上限，无法再安全递增。
+    HeaderGenerationExhausted,
 }
 
 /// 库内统一的 Result 别名。
@@ -35,6 +44,17 @@ impl fmt::Display for VaultError {
             Self::VfsRegister(msg) => write!(f, "VFS registration error: {}", msg),
             Self::InvalidMagic => write!(f, "Invalid envelope header magic bytes"),
             Self::UnsupportedVersion(v) => write!(f, "Unsupported vault format version: {}", v),
+            Self::NoValidHeaderBlock => write!(
+                f,
+                "Neither header generation block passed validation (magic, version or checksum)"
+            ),
+            Self::HeaderChecksumMismatch => write!(
+                f,
+                "Header generation block checksum mismatch: the block was not fully written"
+            ),
+            Self::HeaderGenerationExhausted => {
+                write!(f, "Header generation counter exhausted (u32 overflow)")
+            }
             Self::SlotInactive(slot) => write!(f, "Key slot is inactive: {}", slot),
             Self::AuthenticationFailed => {
                 write!(

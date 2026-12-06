@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use sqlite_envelope_vault::envelope::{DEK_SIZE, HEADER_SIZE, PHYSICAL_PAGE_SIZE};
+use sqlite_envelope_vault::envelope::{BLOCK_SIZE, DEK_SIZE, HEADER_SIZE, PHYSICAL_PAGE_SIZE};
 use sqlite_envelope_vault::{MockHardwareProvider, RecoveryKey, Vault, VaultError};
 
 const PASSWORD: &str = "test-password-0";
@@ -69,9 +69,52 @@ fn read_sentinel(path: &Path, password: &str) -> Result<String, String> {
     Ok(secret)
 }
 
+/// 用救灾码打开并读回哨兵行。
+fn read_sentinel_with_recovery(path: &Path, recovery_key: &str) -> Result<String, String> {
+    let conn = Vault::open_with_recovery(path, recovery_key).map_err(|e| e.to_string())?;
+    let secret = conn
+        .query_row("SELECT secret FROM users WHERE id = 1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|e| e.to_string())?;
+    drop(conn);
+    let _ = Vault::forget(path);
+    Ok(secret)
+}
+
 fn physical_page_count(path: &Path) -> usize {
     let len = std::fs::metadata(path).expect("读元数据失败").len();
     len.saturating_sub(HEADER_SIZE) as usize / PHYSICAL_PAGE_SIZE as usize
+}
+
+/// 造一个写入 `rows` 行、每行 `payload_len` 字节的金库。
+fn create_vault_with_rows(path: &Path, password: &str, rows: usize, payload_len: usize) {
+    let recovery = RecoveryKey::generate_bip39_24_words();
+    let conn = Vault::create(path, password, &recovery).expect("建库失败");
+    conn.execute_batch("CREATE TABLE filler (id INTEGER PRIMARY KEY, blob TEXT NOT NULL);")
+        .expect("建表失败");
+
+    let payload = "x".repeat(payload_len);
+    for id in 1..=rows {
+        conn.execute(
+            "INSERT INTO filler (id, blob) VALUES (?1, ?2)",
+            (id as i64, payload.clone()),
+        )
+        .expect("写填充行失败");
+    }
+
+    drop(conn);
+    Vault::forget(path).expect("清理 DEK 失败");
+}
+
+/// 返回 4KB 头区内内容发生变化的代块下标（0 = A，1 = B）。
+fn changed_header_blocks(before: &[u8], after: &[u8]) -> Vec<usize> {
+    (0..HEADER_SIZE as usize / BLOCK_SIZE)
+        .filter(|&index| {
+            let start = index * BLOCK_SIZE;
+            before[start..start + BLOCK_SIZE] != after[start..start + BLOCK_SIZE]
+        })
+        .collect()
 }
 
 #[test]
@@ -158,6 +201,42 @@ fn change_password_rotates_access_and_preserves_data() {
     assert!(Vault::open(&path, PASSWORD).is_err(), "旧密码必须失效");
     assert_eq!(
         read_sentinel(&path, NEW_PASSWORD).expect("读回失败"),
+        SENTINEL
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 连续多代改密之后，真实 SQLite 库仍必须能被打开并读回原数据。
+///
+/// 这条用例守的是 A/B 双代的整体正确性：每次改密把活动块推到另一块上，
+/// 若哪一代的槽位没被完整搬过去，这里会以"打不开"或"读出错数据"暴露出来。
+#[test]
+fn repeated_password_changes_keep_the_database_readable() {
+    const ROUNDS: usize = 4;
+    let path = temp_vault_path("multi-change");
+    let recovery = create_populated_vault(&path, PASSWORD);
+
+    let mut current = PASSWORD.to_string();
+    for round in 0..ROUNDS {
+        let next = format!("{NEW_PASSWORD}-{round}");
+        Vault::change_password(&path, &current, &next).expect("改密失败");
+        assert_eq!(
+            read_sentinel(&path, &next).expect("改密后读回失败"),
+            SENTINEL,
+            "第 {} 轮改密后数据必须完好",
+            round + 1
+        );
+        current = next;
+    }
+
+    assert!(
+        Vault::open(&path, PASSWORD).is_err(),
+        "最初的主密码必须早已失效"
+    );
+    // 救灾码从未被动过，任何一代都必须仍能打开——A/B 轮转不得把它甩丢。
+    assert_eq!(
+        read_sentinel_with_recovery(&path, &recovery).expect("救灾码读回失败"),
         SENTINEL
     );
 
@@ -289,6 +368,77 @@ fn hardware_read_failure_does_not_fall_back_to_plaintext() {
     assert_eq!(read_sentinel(&path, PASSWORD).expect("读回失败"), SENTINEL);
 
     let _ = std::fs::remove_file(&path);
+}
+
+/// 大库与小库的填充规模：大库必须显著大于小库，否则对照没有意义。
+const LARGE_ROWS: usize = 250;
+const LARGE_PAYLOAD_LEN: usize = 3900;
+const MIN_SIZE_RATIO: usize = 10;
+
+/// 改密的写入量必须与数据库体积无关。
+///
+/// 这里不用计时断言（易抖动），而是做结构性证明：
+/// 1. 改密前后文件长度不变——就地写块不可能撑大或截断文件；
+/// 2. 4096 之后的整个数据区逐字节不变——零迁移；
+/// 3. 4KB 头区里发生变化的代块**恰好是一个**，且两次改密落在同一个块上。
+///
+/// 满足这三条，等价于"这次操作最多改写了 2048 字节"，与库是 1 页还是 200 页无关。
+#[test]
+fn change_password_footprint_is_constant_regardless_of_database_size() {
+    let small = temp_vault_path("footprint-small");
+    let large = temp_vault_path("footprint-large");
+    create_vault_with_rows(&small, PASSWORD, 1, 0);
+    create_vault_with_rows(&large, PASSWORD, LARGE_ROWS, LARGE_PAYLOAD_LEN);
+
+    let small_before = std::fs::read(&small).expect("读文件失败");
+    let large_before = std::fs::read(&large).expect("读文件失败");
+    assert!(
+        large_before.len() >= small_before.len() * MIN_SIZE_RATIO,
+        "对照大库必须显著大于小库: {} vs {} 字节",
+        large_before.len(),
+        small_before.len()
+    );
+    assert!(
+        physical_page_count(&large) >= 100,
+        "大库应至少有 100 个物理页"
+    );
+
+    for (label, path, before) in [
+        ("小库", &small, &small_before),
+        ("大库", &large, &large_before),
+    ] {
+        Vault::change_password(path, PASSWORD, NEW_PASSWORD).expect("改密失败");
+        let after = std::fs::read(path).expect("读文件失败");
+
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "{label}: 改密不得改变物理文件长度"
+        );
+        assert_eq!(
+            before[HEADER_SIZE as usize..],
+            after[HEADER_SIZE as usize..],
+            "{label}: 改密不得触碰数据区"
+        );
+        assert_eq!(
+            changed_header_blocks(before, &after),
+            vec![1],
+            "{label}: 只有非活动代块 B 可以被改写"
+        );
+
+        assert!(
+            Vault::open(path, PASSWORD).is_err(),
+            "{label}: 旧密码必须失效"
+        );
+        assert!(
+            Vault::open(path, NEW_PASSWORD).is_ok(),
+            "{label}: 新密码必须能开库"
+        );
+        let _ = Vault::forget(path);
+    }
+
+    let _ = std::fs::remove_file(&small);
+    let _ = std::fs::remove_file(&large);
 }
 
 #[test]

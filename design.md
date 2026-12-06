@@ -128,13 +128,17 @@ sqlite-envelope-vault/
 ## 物理文件布局规范
 ```text
 
-物理偏移 0 ~ 4095: 4KB 独立头部信封区 (Header Envelope)
+物理偏移 0 ~ 4095: 4KB 独立头部信封区 (Header Envelope) = 两个 2048 字节"代块" (Generation Block)
+│
+│  代块 A 位于偏移 0，代块 B 位于偏移 2048；下列偏移一律相对块首。
+│  改密只重写"非活动"的那一块，因此耗时与数据库体积无关（常数时间）。
 │
 ├── [基础标识] (16B)
-│   ├── Magic: b"SEC_SQL3" (8B)
-│   ├── Version: 0x03 (1B)
+│   ├── Magic: b"SEC_SQL4" (8B)
+│   ├── Version: 0x04 (1B)
 │   ├── Flags: 0x07 (1B) [Bit 0: 密码启用, Bit 1: 恢复码启用, Bit 2: 硬件槽启用]
-│   └── Reserved: (6B)
+│   ├── Generation: (4B, u32 小端) 本代序号，自 0 起单调递增
+│   └── Reserved: (2B)
 │
 ├── [Slot 0: 日常密码槽] (128B)
 │   ├── Active: 0x01 (1B)
@@ -158,12 +162,27 @@ sqlite-envelope-vault/
 │   ├── Wrapped DEK: (48B)
 │   └── Reserved: (150B)
 │
-├── [剩余保留区] (3568B) -> 全部填 0x00，留作未来扩展
+├── [块内填充区] (1488B, 块内偏移 528 ~ 2015) -> 全部填 0x00，留作未来扩展
+│
+├── [块校验和] (32B, 块内偏移 2016 ~ 2047)
+│   └── SHA-256(本块偏移 0 ~ 2015)，不覆盖校验和字段自身
+│
+├── [A/B 双代协议]
+│   ├── 读取: 逐块校验 Magic / Version / 校验和，在通过校验的块中取 Generation 最大者；
+│   │        两块都不可用时整库报错，绝不回退明文。
+│   ├── 建库: Generation 0 写入代块 A 并封上校验和；代块 B 保持全 0，因而必然被忽略。
+│   └── 改密: 解析出活动块 (Generation = G)，把 G+1 的新块整块就地写入另一块并 fsync。
+│            旧块全程不被触碰，写入量恒为 2048 字节，与库体积无关；
+│            掉电最多留下一个半写块，其校验和必然失配，读端自动丢弃并回落旧块。
 │
 物理偏移 4096 ~ 结束: 逐页加密数据区
 ├── Page 0 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 0)
 ├── Page 1 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 1)
 └── ...
+
+版本说明: 格式版本由 0x03 升至 0x04，魔数由 b"SEC_SQL3" 改为 b"SEC_SQL4"。
+0x03 格式的金库从未以可工作状态发布过，因此不做向后兼容读取：旧文件会以
+InvalidMagic / NoValidHeaderBlock 明确报错，而不是被静默误读。
 
 ```
 
@@ -205,13 +224,17 @@ CREATE VIRTUAL TABLE posts_fts USING fts5(title, content);
 物理文件布局规范
 
 text
-物理偏移 0 ~ 4095: 4KB 独立头部信封区 (Header Envelope)
+物理偏移 0 ~ 4095: 4KB 独立头部信封区 (Header Envelope) = 两个 2048 字节"代块" (Generation Block)
+│
+│  代块 A 位于偏移 0，代块 B 位于偏移 2048；下列偏移一律相对块首。
+│  改密只重写"非活动"的那一块，因此耗时与数据库体积无关（常数时间）。
 │
 ├── [基础标识] (16B)
-│   ├── Magic: b"SEC_SQL3" (8B)
-│   ├── Version: 0x03 (1B)
+│   ├── Magic: b"SEC_SQL4" (8B)
+│   ├── Version: 0x04 (1B)
 │   ├── Flags: 0x07 (1B) [Bit 0: 密码启用, Bit 1: 恢复码启用, Bit 2: 硬件槽启用]
-│   └── Reserved: (6B)
+│   ├── Generation: (4B, u32 小端) 本代序号，自 0 起单调递增
+│   └── Reserved: (2B)
 │
 ├── [Slot 0: 日常密码槽] (128B)
 │   ├── Active: 0x01 (1B)
@@ -235,12 +258,27 @@ text
 │   ├── Wrapped DEK: (48B)
 │   └── Reserved: (150B)
 │
-├── [剩余保留区] (3568B) -> 全部填 0x00，留作未来扩展
+├── [块内填充区] (1488B, 块内偏移 528 ~ 2015) -> 全部填 0x00，留作未来扩展
+│
+├── [块校验和] (32B, 块内偏移 2016 ~ 2047)
+│   └── SHA-256(本块偏移 0 ~ 2015)，不覆盖校验和字段自身
+│
+├── [A/B 双代协议]
+│   ├── 读取: 逐块校验 Magic / Version / 校验和，在通过校验的块中取 Generation 最大者；
+│   │        两块都不可用时整库报错，绝不回退明文。
+│   ├── 建库: Generation 0 写入代块 A 并封上校验和；代块 B 保持全 0，因而必然被忽略。
+│   └── 改密: 解析出活动块 (Generation = G)，把 G+1 的新块整块就地写入另一块并 fsync。
+│            旧块全程不被触碰，写入量恒为 2048 字节，与库体积无关；
+│            掉电最多留下一个半写块，其校验和必然失配，读端自动丢弃并回落旧块。
 │
 物理偏移 4096 ~ 结束: 逐页加密数据区
 ├── Page 0 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 0)
 ├── Page 1 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 1)
 └── ...
+
+版本说明: 格式版本由 0x03 升至 0x04，魔数由 b"SEC_SQL3" 改为 b"SEC_SQL4"。
+0x03 格式的金库从未以可工作状态发布过，因此不做向后兼容读取：旧文件会以
+InvalidMagic / NoValidHeaderBlock 明确报错，而不是被静默误读。
 SQLite 全文搜索与信封加密架构白皮书
 
 本文档汇总了关于 SQLite 全文检索 (FTS5) 实现机理、加解密方案全景评估、以及基于 sqlite-vfs 的纯 Rust 单文件信封加密架构设计的完整技术论证与工程实现规范。

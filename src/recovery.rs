@@ -223,7 +223,7 @@ impl RecoveryKey {
         bits[ENTROPY_BYTES] = checksum;
 
         let mut indices = [0u16; BIP39_WORD_COUNT];
-        for i in 0..BIP39_WORD_COUNT {
+        for (i, slot) in indices.iter_mut().enumerate() {
             let bit_offset = i * 11;
             let byte_idx = bit_offset / 8;
             let bit_in_byte = bit_offset % 8;
@@ -238,7 +238,7 @@ impl RecoveryKey {
 
             let combined = (b0 << 16) | (b1 << 8) | b2;
             let shift = 24 - 11 - bit_in_byte;
-            indices[i] = ((combined >> shift) & 0x7ff) as u16;
+            *slot = ((combined >> shift) & 0x7ff) as u16;
         }
         indices
     }

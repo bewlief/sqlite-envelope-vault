@@ -2,28 +2,45 @@
 //!
 //! # 物理文件布局
 //!
+//! 4KB 头区被切成**两个 2048 字节的代块 (generation block)**，记作 A / B。
+//! 每次改密只重写其中**非活动**的那一块，因此耗时与数据库体积无关。
+//!
 //! ```text
-//! 偏移 0 ~ 4095    4KB 头部信封区
-//!   0..8     Magic  b"SEC_SQL3"
-//!   8        Version 0x03
-//!   9        Flags  (Bit0 密码槽 / Bit1 恢复槽 / Bit2 硬件槽)
-//!   10..16   Reserved
-//!   16..144  Slot 0 日常密码槽   (active, salt, xnonce, wrapped DEK, reserved)
-//!   144..272 Slot 1 紧急恢复槽   (同上布局)
-//!   272..528 Slot 2 硬件安全槽   (active, provider, key id, xnonce, wrapped DEK, reserved)
-//!   528..4096 Reserved，全 0x00
+//! 偏移 0 ~ 4095    4KB 头部信封区 = 2 个 2048 字节代块
+//!   代块内偏移（相对块首，A 块为 0，B 块为 2048）：
+//!   0..8      Magic       b"SEC_SQL4"
+//!   8         Version     0x04
+//!   9         Flags       (Bit0 密码槽 / Bit1 恢复槽 / Bit2 硬件槽)
+//!   10..14    Generation  u32 小端
+//!   14..16    Reserved
+//!   16..144   Slot 0 日常密码槽   (active, salt, xnonce, wrapped DEK, reserved)
+//!   144..272  Slot 1 紧急恢复槽   (同上布局)
+//!   272..528  Slot 2 硬件安全槽   (active, provider, key id, xnonce, wrapped DEK, reserved)
+//!   528..2016 填充区，全 0x00
+//!   2016..2048 Checksum  SHA-256(本块 0..2016)
 //! 偏移 4096 ~ 结束  逐页加密数据区，每物理页 4136 字节
 //! ```
 //!
+//! # 为什么是 A/B 双代
+//!
+//! 改密必须同时满足"常数时间"与"掉电不坏库"。历史上有两种都不达标的做法：
+//!
+//! - 只写头部再 rename：文件会被截断到 4096 字节，数据区整段丢失；
+//! - 写「新头部 + 原样搬运的数据区」再 rename：原子且安全，但是 O(文件体积)。
+//!
+//! A/B 双代把两者拆开：旧块**永远不被触碰**，新块整块就地覆写。掉电时最多留下
+//! 一个半写块，其校验和必然失配，读端直接丢弃它并回落到仍然有效的旧块。
+//!
 //! 所有偏移量以具名常量表达，避免散落的魔术数字。
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
 use rand::RngCore;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Result, VaultError};
@@ -34,6 +51,10 @@ use crate::error::{Result, VaultError};
 
 /// 头部信封区大小（字节）。与磁盘 4K 扇区对齐。
 pub const HEADER_SIZE: u64 = 4096;
+/// 单个代块大小（字节）。4KB 头区恰好容纳两个代块。
+pub const BLOCK_SIZE: usize = 2048;
+/// 头区内的代块数量（A/B 双代）。
+pub const BLOCK_COUNT: usize = 2;
 /// SQLite 逻辑页大小。
 pub const LOGICAL_PAGE_SIZE: u64 = 4096;
 /// XChaCha20 的 192-bit 扩展 Nonce 长度。
@@ -42,13 +63,13 @@ pub const NONCE_SIZE: usize = 24;
 pub const TAG_SIZE: usize = 16;
 /// 物理页大小：4096 密文 + 24 Nonce + 16 Tag = 4136 字节。
 ///
-/// 注意 design.md 第 346 行的公式段误写为 4124，此处以算术正确的 4136 为准。
+/// 注意 design.md 的公式段误写为 4124，此处以算术正确的 4136 为准。
 pub const PHYSICAL_PAGE_SIZE: u64 = LOGICAL_PAGE_SIZE + (NONCE_SIZE + TAG_SIZE) as u64;
 
 /// 文件魔数。
-pub const MAGIC: &[u8; 8] = b"SEC_SQL3";
+pub const MAGIC: &[u8; 8] = b"SEC_SQL4";
 /// 信封格式版本。
-pub const VERSION: u8 = 0x03;
+pub const VERSION: u8 = 0x04;
 
 /// DEK 长度（256-bit）。
 pub const DEK_SIZE: usize = 32;
@@ -57,18 +78,32 @@ pub const KEK_SIZE: usize = 32;
 /// 每槽位的盐长度。
 pub const SALT_SIZE: usize = 16;
 
+/// 建库时的初始代序号。
+const INITIAL_GENERATION: u32 = 0;
+
 // Argon2id (RFC 9106) 推荐参数：64 MiB 内存、3 轮迭代、4 通道并行。
 const ARGON2_MEMORY_KIB: u32 = 64 * 1024;
 const ARGON2_ITERATIONS: u32 = 3;
 const ARGON2_LANES: u32 = 4;
 
 // ---------------------------------------------------------------------------
-// 头部字段偏移量
+// 代块字段偏移量（均相对块首）
 // ---------------------------------------------------------------------------
 
 const OFF_MAGIC: usize = 0;
 const OFF_VERSION: usize = 8;
 const OFF_FLAGS: usize = 9;
+/// Generation 字段起始偏移，占用 10..14。
+const OFF_GENERATION: usize = OFF_FLAGS + 1;
+/// Generation 字段宽度（字节）。
+const GENERATION_SIZE: usize = 4;
+
+/// 校验和长度（SHA-256 摘要）。
+const CHECKSUM_SIZE: usize = 32;
+/// 校验和字段起始偏移，占用 2016..2048。
+const CHECKSUM_OFFSET: usize = BLOCK_SIZE - CHECKSUM_SIZE;
+/// 校验和覆盖的字节数：代块前 2016 字节。
+const CHECKSUMMED_LEN: usize = CHECKSUM_OFFSET;
 
 /// Slot 0（日常密码槽）起始偏移，占用 16..144。
 const SLOT0_OFFSET: usize = 16;
@@ -76,7 +111,7 @@ const SLOT0_ACTIVE: usize = SLOT0_OFFSET;
 const SLOT0_SALT: usize = SLOT0_OFFSET + 1;
 const SLOT0_NONCE: usize = SLOT0_SALT + SALT_SIZE;
 const SLOT0_WRAPPED: usize = SLOT0_NONCE + NONCE_SIZE;
-// 槽位结束偏移仅用于测试中断言"改密只影响 Slot 0"，非测试构建下未被引用。
+// 槽位结束偏移仅用于测试断言，非测试构建下未被引用。
 #[allow(dead_code)]
 const SLOT0_END: usize = SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE;
 
@@ -96,7 +131,10 @@ const SLOT2_PROVIDER: usize = SLOT2_OFFSET + 1;
 const SLOT2_KEY_ID: usize = SLOT2_PROVIDER + 1;
 const SLOT2_NONCE: usize = SLOT2_KEY_ID + DEK_SIZE;
 const SLOT2_WRAPPED: usize = SLOT2_NONCE + NONCE_SIZE;
+#[allow(dead_code)]
 const SLOT2_END: usize = SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE;
+/// Slot 2 的保留区结束偏移（272 + 256），也是代块填充区的起点。
+const SLOT2_RESERVED_END: usize = SLOT2_OFFSET + 256;
 
 /// 槽位激活标记值。
 const SLOT_ACTIVE: u8 = 0x01;
@@ -105,7 +143,7 @@ const SLOT_ACTIVE: u8 = 0x01;
 // 标志位与提供商标识
 // ---------------------------------------------------------------------------
 
-/// 头部 Flags 字节（偏移 9）的位定义。
+/// 代块 Flags 字节（块内偏移 9）的位定义。
 pub mod flags {
     /// Bit 0：密码槽启用。
     pub const PASS_ACTIVE: u8 = 0b0000_0001;
@@ -132,6 +170,110 @@ pub struct HardwareSlotInfo {
     pub provider: u8,
     /// 硬件侧密钥标识。
     pub key_id: [u8; 32],
+}
+
+/// 已定位并通过校验的活动代块。
+#[derive(Debug)]
+struct ActiveBlock<'a> {
+    /// 代块在 4096 字节头区内的起始偏移。
+    offset: usize,
+    /// 该代的序号。
+    generation: u32,
+    /// 指向 `header` 内部的块切片，长度恒为 [`BLOCK_SIZE`]。
+    bytes: &'a [u8],
+}
+
+// ---------------------------------------------------------------------------
+// 代块编解码原语
+// ---------------------------------------------------------------------------
+
+/// SHA-256 校验和：覆盖代块的前 2016 字节，不含校验和字段自身。
+fn block_checksum(block: &[u8]) -> [u8; CHECKSUM_SIZE] {
+    let mut hasher = Sha256::new();
+    hasher.update(&block[..CHECKSUMMED_LEN]);
+    hasher.finalize().into()
+}
+
+/// 读出代块的 generation 字段。
+fn read_generation(block: &[u8]) -> u32 {
+    let mut buf = [0u8; GENERATION_SIZE];
+    buf.copy_from_slice(&block[OFF_GENERATION..OFF_GENERATION + GENERATION_SIZE]);
+    u32::from_le_bytes(buf)
+}
+
+/// 写入代块的 generation 字段。
+fn write_generation(block: &mut [u8], generation: u32) {
+    block[OFF_GENERATION..OFF_GENERATION + GENERATION_SIZE]
+        .copy_from_slice(&generation.to_le_bytes());
+}
+
+/// 重算并写入校验和。**必须在槽位内容全部改完之后调用**，
+/// 否则校验和覆盖的就不是最终落盘的内容。
+fn seal_block(block: &mut [u8]) {
+    let checksum = block_checksum(block);
+    block[CHECKSUM_OFFSET..BLOCK_SIZE].copy_from_slice(&checksum);
+}
+
+/// 校验单个代块：魔数、版本与校验和。通过时返回其 generation。
+fn validate_block(block: &[u8]) -> Result<u32> {
+    if block.len() < BLOCK_SIZE {
+        return Err(VaultError::InvalidMagic);
+    }
+    if &block[OFF_MAGIC..OFF_MAGIC + MAGIC.len()] != MAGIC {
+        return Err(VaultError::InvalidMagic);
+    }
+    if block[OFF_VERSION] != VERSION {
+        return Err(VaultError::UnsupportedVersion(block[OFF_VERSION]));
+    }
+    if block[CHECKSUM_OFFSET..BLOCK_SIZE] != block_checksum(block)[..] {
+        return Err(VaultError::HeaderChecksumMismatch);
+    }
+    Ok(read_generation(block))
+}
+
+/// 返回与活动代块相对的那个代块偏移。
+const fn inactive_block_offset(active_offset: usize) -> usize {
+    if active_offset == 0 {
+        BLOCK_SIZE
+    } else {
+        0
+    }
+}
+
+/// 在两个代块中挑出 generation 最高且校验通过的那一个。
+///
+/// 单个代块校验失败不是错误——那正是掉电半写留下的残骸，跳过即可；
+/// 只有两个代块**都**不可用时才报错。
+fn resolve_active(header: &[u8]) -> Result<ActiveBlock<'_>> {
+    if header.len() < HEADER_SIZE as usize {
+        return Err(VaultError::InvalidMagic);
+    }
+
+    let mut best: Option<ActiveBlock<'_>> = None;
+    for index in 0..BLOCK_COUNT {
+        let offset = index * BLOCK_SIZE;
+        let block = &header[offset..offset + BLOCK_SIZE];
+        // 校验失败的块被有意丢弃，不向上冒泡：另一块可能仍然完好。
+        let generation = match validate_block(block) {
+            Ok(generation) => generation,
+            Err(_) => continue,
+        };
+
+        let candidate = ActiveBlock {
+            offset,
+            generation,
+            bytes: block,
+        };
+        let replaces_current = match best {
+            Some(ref current) => candidate.generation > current.generation,
+            None => true,
+        };
+        if replaces_current {
+            best = Some(candidate);
+        }
+    }
+
+    best.ok_or(VaultError::NoValidHeaderBlock)
 }
 
 /// 信封编解码器：KEK 派生、DEK 包裹/解封，以及头部信封的读写。
@@ -199,23 +341,23 @@ impl Envelope {
         Ok(Zeroizing::new(dek))
     }
 
-    /// 校验头部魔数与版本。
+    /// 在 4KB 头区的两个代块中解析出活动代块，返回其完整 2048 字节。
+    ///
+    /// 规则：逐块校验魔数、版本与校验和，在通过校验的块中取 generation 最大者；
+    /// 两块都不可用时返回 [`VaultError::NoValidHeaderBlock`]。
+    pub fn resolve_block(header: &[u8]) -> Result<&[u8]> {
+        resolve_active(header).map(|block| block.bytes)
+    }
+
+    /// 校验 4KB 头区：至少存在一个通过校验的代块。
     pub fn validate_header(header: &[u8]) -> Result<()> {
-        if header.len() < HEADER_SIZE as usize {
-            return Err(VaultError::InvalidMagic);
-        }
-        if &header[OFF_MAGIC..OFF_MAGIC + MAGIC.len()] != MAGIC {
-            return Err(VaultError::InvalidMagic);
-        }
-        if header[OFF_VERSION] != VERSION {
-            return Err(VaultError::UnsupportedVersion(header[OFF_VERSION]));
-        }
-        Ok(())
+        resolve_active(header).map(|_| ())
     }
 
     /// 创建全新数据库的 4KB 信封头：初始化 Slot 0（密码）与 Slot 1（恢复码）。
     ///
-    /// 返回头部字节与新生成的 DEK。Slot 2 保持全 0，留待硬件绑定。
+    /// 返回头部字节与新生成的 DEK。generation 0 写入代块 A 并封上校验和；
+    /// 代块 B 保持全 0，其校验和必然失配，读取时会被直接忽略。
     pub fn create_header(
         password: &str,
         recovery_key: &str,
@@ -225,31 +367,31 @@ impl Envelope {
         let dek = Zeroizing::new(dek_bytes);
 
         // Slot 0：主密码槽
-        let mut salt_pass = [0u8; SALT_SIZE];
-        rand::thread_rng().fill_bytes(&mut salt_pass);
-        let kek_pass = Self::derive_kek(password, &salt_pass)?;
-        let (nonce_pass, wrapped_pass) = Self::wrap_dek(&kek_pass, &dek)?;
-
+        let (salt_pass, nonce_pass, wrapped_pass) = Self::rewrap_with(&dek, password)?;
         // Slot 1：恢复码槽，包裹同一份 DEK
-        let mut salt_rec = [0u8; SALT_SIZE];
-        rand::thread_rng().fill_bytes(&mut salt_rec);
-        let kek_rec = Self::derive_kek(recovery_key, &salt_rec)?;
-        let (nonce_rec, wrapped_rec) = Self::wrap_dek(&kek_rec, &dek)?;
+        let (salt_rec, nonce_rec, wrapped_rec) = Self::rewrap_with(&dek, recovery_key)?;
 
         let mut header = vec![0u8; HEADER_SIZE as usize];
-        header[OFF_MAGIC..OFF_MAGIC + MAGIC.len()].copy_from_slice(MAGIC);
-        header[OFF_VERSION] = VERSION;
-        header[OFF_FLAGS] = flags::PASS_ACTIVE | flags::REC_ACTIVE;
+        {
+            let block = &mut header[..BLOCK_SIZE];
+            block[OFF_MAGIC..OFF_MAGIC + MAGIC.len()].copy_from_slice(MAGIC);
+            block[OFF_VERSION] = VERSION;
+            block[OFF_FLAGS] = flags::PASS_ACTIVE | flags::REC_ACTIVE;
+            write_generation(block, INITIAL_GENERATION);
 
-        header[SLOT0_ACTIVE] = SLOT_ACTIVE;
-        header[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(&salt_pass);
-        header[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&nonce_pass);
-        header[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped_pass);
+            block[SLOT0_ACTIVE] = SLOT_ACTIVE;
+            block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(&salt_pass);
+            block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&nonce_pass);
+            block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE]
+                .copy_from_slice(&wrapped_pass);
 
-        header[SLOT1_ACTIVE] = SLOT_ACTIVE;
-        header[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(&salt_rec);
-        header[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&nonce_rec);
-        header[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped_rec);
+            block[SLOT1_ACTIVE] = SLOT_ACTIVE;
+            block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(&salt_rec);
+            block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&nonce_rec);
+            block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped_rec);
+
+            seal_block(block);
+        }
 
         Ok((header, dek))
     }
@@ -259,14 +401,14 @@ impl Envelope {
         header: &[u8],
         password: &str,
     ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
-        Self::validate_header(header)?;
-        if header[SLOT0_ACTIVE] != SLOT_ACTIVE {
+        let block = Self::resolve_block(header)?;
+        if block[SLOT0_ACTIVE] != SLOT_ACTIVE {
             return Err(VaultError::SlotInactive("Password slot (Slot 0)"));
         }
 
-        let salt = &header[SLOT0_SALT..SLOT0_SALT + SALT_SIZE];
-        let nonce = &header[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE];
-        let wrapped = &header[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE];
+        let salt = &block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE];
+        let nonce = &block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE];
+        let wrapped = &block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE];
 
         let kek = Self::derive_kek(password, salt)?;
         Self::unwrap_dek(&kek, nonce, wrapped)
@@ -277,57 +419,58 @@ impl Envelope {
         header: &[u8],
         recovery_key: &str,
     ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
-        Self::validate_header(header)?;
-        if header[SLOT1_ACTIVE] != SLOT_ACTIVE {
+        let block = Self::resolve_block(header)?;
+        if block[SLOT1_ACTIVE] != SLOT_ACTIVE {
             return Err(VaultError::SlotInactive("Recovery slot (Slot 1)"));
         }
 
-        let salt = &header[SLOT1_SALT..SLOT1_SALT + SALT_SIZE];
-        let nonce = &header[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE];
-        let wrapped = &header[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE];
+        let salt = &block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE];
+        let nonce = &block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE];
+        let wrapped = &block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE];
 
         let kek = Self::derive_kek(recovery_key, salt)?;
         Self::unwrap_dek(&kek, nonce, wrapped)
     }
 
-    /// 无损改密：仅重包装 Slot 0，数据区不做任何重新加密。
+    /// 毫秒级无损改密：**常数时间**，与数据库体积无关。
     ///
-    /// 数据区只是逐字节搬运到临时文件再原子 rename 回来，因此**耗时与数据库体积
-    /// 成正比**，不是常数时间；换来的是"中途断电不会损坏数据库"——任一时刻目标
-    /// 文件要么是旧头部+旧数据区，要么是新头部+同一份数据区。
+    /// 只有 Slot 0 的包裹密文被重新计算，DEK 与整个加密数据区一个字节都不动。
+    /// 落盘走 A/B 双代协议：先解析出当前活动代块（generation = G），把
+    /// 「G + 1 的新块」整块就地写进**另一个**代块并 `fsync`；旧块全程不被触碰。
+    /// 因此写入量恒为 2048 字节，1 GB 的库和 1 KB 的库改密开销完全一样。
+    ///
+    /// 掉电安全性来自校验和：新块的任何半写状态都会让块尾 SHA-256 失配，
+    /// 读端丢弃它并回落到仍然有效的旧块，绝不会读到半新半旧的槽位。
     pub fn change_password(path: &Path, old_pass: &str, new_pass: &str) -> Result<()> {
-        let mut header = Self::read_header(path)?;
-
+        let header = Self::read_header(path)?;
         let dek = Self::unlock_with_password(&header, old_pass)?;
+        let (salt, nonce, wrapped) = Self::rewrap_with(&dek, new_pass)?;
 
-        let mut new_salt = [0u8; SALT_SIZE];
-        rand::thread_rng().fill_bytes(&mut new_salt);
-        let new_kek = Self::derive_kek(new_pass, &new_salt)?;
-        let (new_nonce, new_wrapped) = Self::wrap_dek(&new_kek, &dek)?;
-
-        header[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(&new_salt);
-        header[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&new_nonce);
-        header[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&new_wrapped);
-
-        Self::write_header_atomic(path, &header)
+        Self::rotate_header(path, &header, |block| {
+            block[SLOT0_ACTIVE] = SLOT_ACTIVE;
+            block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(&salt);
+            block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
+            block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
+        })?;
+        Ok(())
     }
 
-    /// 重置紧急恢复码：仅重包装 Slot 1，数据区不做任何重新加密。
+    /// 毫秒级重置紧急恢复码：**常数时间**，与数据库体积无关。
+    ///
+    /// 与 [`Self::change_password`] 共用同一套 A/B 双代就地写入协议：
+    /// 只重包装 Slot 1，写入非活动代块的 2048 字节，数据区零迁移。
     pub fn change_recovery_key(path: &Path, password: &str, new_recovery_key: &str) -> Result<()> {
-        let mut header = Self::read_header(path)?;
-
+        let header = Self::read_header(path)?;
         let dek = Self::unlock_with_password(&header, password)?;
+        let (salt, nonce, wrapped) = Self::rewrap_with(&dek, new_recovery_key)?;
 
-        let mut new_salt = [0u8; SALT_SIZE];
-        rand::thread_rng().fill_bytes(&mut new_salt);
-        let new_kek = Self::derive_kek(new_recovery_key, &new_salt)?;
-        let (new_nonce, new_wrapped) = Self::wrap_dek(&new_kek, &dek)?;
-
-        header[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(&new_salt);
-        header[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&new_nonce);
-        header[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&new_wrapped);
-
-        Self::write_header_atomic(path, &header)
+        Self::rotate_header(path, &header, |block| {
+            block[SLOT1_ACTIVE] = SLOT_ACTIVE;
+            block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(&salt);
+            block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
+            block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
+        })?;
+        Ok(())
     }
 
     /// 使用硬件密钥解锁 Slot 2。
@@ -335,18 +478,20 @@ impl Envelope {
         header: &[u8],
         hw_kek: &[u8; KEK_SIZE],
     ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
-        Self::validate_header(header)?;
-        if header[SLOT2_ACTIVE] != SLOT_ACTIVE {
+        let block = Self::resolve_block(header)?;
+        if block[SLOT2_ACTIVE] != SLOT_ACTIVE {
             return Err(VaultError::SlotInactive("Hardware slot (Slot 2)"));
         }
 
-        let nonce = &header[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE];
-        let wrapped = &header[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE];
+        let nonce = &block[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE];
+        let wrapped = &block[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE];
 
         Self::unwrap_dek(hw_kek, nonce, wrapped)
     }
 
     /// 将数据库绑定至硬件安全槽：用 hw_kek 包裹 DEK 写入 Slot 2。
+    ///
+    /// 与改密同样走 A/B 双代就地写入，开销恒为 2048 字节。
     pub fn bind_hardware_key(
         path: &Path,
         password: &str,
@@ -354,53 +499,54 @@ impl Envelope {
         key_id: &[u8; DEK_SIZE],
         hw_kek: &[u8; KEK_SIZE],
     ) -> Result<()> {
-        let mut header = Self::read_header(path)?;
-
+        let header = Self::read_header(path)?;
         let dek = Self::unlock_with_password(&header, password)?;
         let (nonce, wrapped) = Self::wrap_dek(hw_kek, &dek)?;
 
-        header[OFF_FLAGS] |= flags::HW_ACTIVE;
-
-        header[SLOT2_ACTIVE] = SLOT_ACTIVE;
-        header[SLOT2_PROVIDER] = provider;
-        header[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE].copy_from_slice(key_id);
-        header[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
-        header[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
-        header[SLOT2_END..].fill(0);
-
-        Self::write_header_atomic(path, &header)
+        Self::rotate_header(path, &header, |block| {
+            block[OFF_FLAGS] |= flags::HW_ACTIVE;
+            block[SLOT2_ACTIVE] = SLOT_ACTIVE;
+            block[SLOT2_PROVIDER] = provider;
+            block[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE].copy_from_slice(key_id);
+            block[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
+            block[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
+        })?;
+        Ok(())
     }
 
     /// 解绑硬件槽：清除 HW_ACTIVE 标志并清零 Slot 2 物理区。
+    ///
+    /// 与改密同样走 A/B 双代就地写入，开销恒为 2048 字节。
     pub fn unbind_hardware_key(path: &Path, password: &str) -> Result<()> {
-        let mut header = Self::read_header(path)?;
+        let header = Self::read_header(path)?;
 
         // 解绑属于特权操作，必须能用主密码验证权限。
         let _ = Self::unlock_with_password(&header, password)?;
 
-        header[OFF_FLAGS] &= !flags::HW_ACTIVE;
-        header[SLOT2_OFFSET..].fill(0);
-
-        Self::write_header_atomic(path, &header)
+        Self::rotate_header(path, &header, |block| {
+            block[OFF_FLAGS] &= !flags::HW_ACTIVE;
+            block[SLOT2_OFFSET..SLOT2_RESERVED_END].fill(0);
+        })?;
+        Ok(())
     }
 
     /// 读取 Slot 2 的硬件元信息；未激活时返回 `None`。
     pub fn get_hardware_slot_info(header: &[u8]) -> Result<Option<HardwareSlotInfo>> {
-        Self::validate_header(header)?;
-        if header[SLOT2_ACTIVE] != SLOT_ACTIVE {
+        let block = Self::resolve_block(header)?;
+        if block[SLOT2_ACTIVE] != SLOT_ACTIVE {
             return Ok(None);
         }
         let mut key_id = [0u8; DEK_SIZE];
-        key_id.copy_from_slice(&header[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE]);
+        key_id.copy_from_slice(&block[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE]);
         Ok(Some(HardwareSlotInfo {
-            provider: header[SLOT2_PROVIDER],
+            provider: block[SLOT2_PROVIDER],
             key_id,
         }))
     }
 
     // -- 内部文件读写辅助 ---------------------------------------------------
 
-    /// 读取并校验 4KB 头部信封。
+    /// 读取 4KB 头部信封并校验至少存在一个可用代块。
     fn read_header(path: &Path) -> Result<Vec<u8>> {
         let mut file = OpenOptions::new().read(true).open(path)?;
         let mut header = vec![0u8; HEADER_SIZE as usize];
@@ -409,76 +555,84 @@ impl Envelope {
         Ok(header)
     }
 
-    /// 以「临时文件 + fsync + 原子 rename」落盘头部信封。
-    ///
-    /// 直接就地覆写 4KB 会在掉电时留下半新半旧的头部——Slot 0 的 salt/nonce/密文
-    /// 三者若不同步，DEK 将永久无法解出，整库报废。这里的写入序列是：
-    ///
-    /// 1. 在**同目录**写临时文件（必须同目录，否则跨文件系统 rename 不再是原子操作）；
-    /// 2. `sync_all` 把数据与元数据刷到磁盘；
-    /// 3. `rename` 原子替换目标文件——任一时刻目标要么是旧头部要么是新头部；
-    /// 4. `sync_all` 目录，确保 rename 这个目录项变更本身也落盘。
-    ///
-    /// 第 4 步容易被漏掉：没有它，rename 可能仍停留在页缓存里，掉电后目标文件
-    /// 会退回旧内容甚至消失。
-    fn write_header_atomic(path: &Path, header: &[u8]) -> Result<()> {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("vault");
-        // 以进程号区分，避免同进程内的并发操作互相覆盖临时文件。
-        let tmp_path = dir.join(format!(".{}.vault-tmp-{}", stem, std::process::id()));
-
-        let result = Self::write_tmp_and_rename(&tmp_path, path, header);
-
-        // 无论成功与否都不留残骸：rename 成功后临时文件已不存在，删除会报错，忽略即可。
-        let _ = fs::remove_file(&tmp_path);
-        result
+    /// 用新口令重新包裹 DEK，返回 `(salt, nonce, wrapped)`。
+    fn rewrap_with(
+        dek: &[u8; DEK_SIZE],
+        password: &str,
+    ) -> Result<([u8; SALT_SIZE], [u8; NONCE_SIZE], Vec<u8>)> {
+        let mut salt = [0u8; SALT_SIZE];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let kek = Self::derive_kek(password, &salt)?;
+        let (nonce, wrapped) = Self::wrap_dek(&kek, dek)?;
+        Ok((salt, nonce, wrapped))
     }
 
-    fn write_tmp_and_rename(tmp_path: &Path, path: &Path, header: &[u8]) -> Result<()> {
-        // 临时文件必须是「新头部 + 原样搬运的数据区」。只写头部的话，rename 之后
-        // 整个文件会缩回 4096 字节，4096 之后的加密数据被整段截掉。
-        let mut source = File::open(path)?;
-        let mut tmp = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(tmp_path)?;
+    /// A/B 双代提交：以活动块为蓝本构造下一代块，就地写进另一个代块。
+    ///
+    /// 序列是「读活动块 → 在内存里造好完整且自洽的新块（含校验和）→ 一次性覆写
+    /// 非活动块 → `fsync`」。活动块自始至终没有被打开写过，因此它永远是可用的回退。
+    ///
+    /// 2048 字节的就地覆写在硬件层面**不是**原子操作，掉电可以留下任意中间态：
+    /// 内容已更新而校验和还是旧的，或者校验和已是新的而内容只写了一半。两种中间态
+    /// 都无法通过 [`validate_block`]——校验和覆盖的是块的最终内容，只要有任何一个
+    /// 字节没落到最终值，SHA-256 就会失配（碰撞概率 2^-256）。读端据此丢弃坏块，
+    /// 回落到仍然有效的旧块。
+    ///
+    /// 返回写入的字节数（恒为 [`BLOCK_SIZE`]），便于测试直接度量写入量。
+    fn rotate_header(path: &Path, header: &[u8], mutate: impl FnOnce(&mut [u8])) -> Result<usize> {
+        let active = resolve_active(header)?;
+        let target_offset = inactive_block_offset(active.offset);
+        let next_generation = active
+            .generation
+            .checked_add(1)
+            .ok_or(VaultError::HeaderGenerationExhausted)?;
 
-        tmp.write_all(header)?;
-        // 数据区不做任何重新加密，只是逐字节搬运；游标与临时文件写入量保持同步。
-        source.seek(SeekFrom::Start(header.len() as u64))?;
-        io::copy(&mut source, &mut tmp)?;
+        // 以活动块的前 2016 字节为蓝本；校验和区留空，稍后重算。
+        let mut next = [0u8; BLOCK_SIZE];
+        next[..CHECKSUMMED_LEN].copy_from_slice(&active.bytes[..CHECKSUMMED_LEN]);
+        write_generation(&mut next, next_generation);
+        // 填充区归零，避免上一代残留字节被悄悄带进新一代。
+        next[SLOT2_RESERVED_END..CHECKSUM_OFFSET].fill(0);
 
-        tmp.flush()?;
-        // 先刷数据再 rename，否则 rename 之后数据可能还没落盘。
-        tmp.sync_all()?;
-        drop(tmp);
-        drop(source);
+        mutate(&mut next);
+        // 校验和必须最后算：它覆盖的是即将落盘的全部有效内容。
+        seal_block(&mut next);
 
-        fs::rename(tmp_path, path)?;
+        Self::write_block_in_place(path, target_offset, &next)
+    }
 
-        // 刷目录，让 rename 的目录项变更持久化。
-        if let Ok(dir) = File::open(path.parent().unwrap_or_else(|| Path::new(".")).join(".")) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+    /// 就地覆写单个代块并 `fsync`。不创建临时文件，不做 rename，不触碰数据区。
+    fn write_block_in_place(path: &Path, offset: usize, block: &[u8]) -> Result<usize> {
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        file.seek(SeekFrom::Start(offset as u64))?;
+        file.write_all(block)?;
+        file.flush()?;
+        // 掉电时最多留下一个半写块；读端会因校验和失配丢弃它。
+        file.sync_all()?;
+        Ok(block.len())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::*;
+
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    /// 在系统临时目录下建一个带信封头的测试文件，返回路径。
+    /// 数据区哨兵：用于断言改密不触碰 4096 之后的任何字节。
+    const DATA_SENTINEL: &[u8] = b"ENCRYPTED-REGION-SENTINEL-PAYLOAD";
+
+    /// 在系统临时目录下建一个带信封头的测试文件，数据区 1 个物理页。
     fn temp_vault(password: &str, recovery: &str) -> PathBuf {
+        temp_vault_with_pages(password, recovery, 1)
+    }
+
+    /// 同上，但数据区撑到 `data_pages` 个物理页，用于对比不同体积下的写入量。
+    fn temp_vault_with_pages(password: &str, recovery: &str, data_pages: usize) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "sev-envelope-test-{}-{}-{}.db",
@@ -491,9 +645,16 @@ mod tests {
         ));
 
         let (header, _dek) = Envelope::create_header(password, recovery).expect("建头失败");
-        // 追加一段"数据区"，用于验证改密不触碰它。
-        let mut body = header.clone();
-        body.extend_from_slice(b"ENCRYPTED-REGION-SENTINEL");
+        // 数据区用确定性填充撑满整数个物理页，充当"改密不得触碰"的对照物。
+        let mut body = header;
+        body.resize(
+            HEADER_SIZE as usize + data_pages * PHYSICAL_PAGE_SIZE as usize,
+            0x5a,
+        );
+        if body.len() >= HEADER_SIZE as usize + DATA_SENTINEL.len() {
+            let start = HEADER_SIZE as usize;
+            body[start..start + DATA_SENTINEL.len()].copy_from_slice(DATA_SENTINEL);
+        }
         fs::write(&path, &body).expect("写测试文件失败");
         path
     }
@@ -502,22 +663,55 @@ mod tests {
         fs::read(path).expect("读测试文件失败")
     }
 
+    fn write_file(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).expect("写测试文件失败");
+    }
+
+    /// 返回头区内内容发生变化的代块下标（0 = A，1 = B）。
+    fn changed_blocks(before: &[u8], after: &[u8]) -> Vec<usize> {
+        (0..BLOCK_COUNT)
+            .filter(|&index| {
+                let start = index * BLOCK_SIZE;
+                before[start..start + BLOCK_SIZE] != after[start..start + BLOCK_SIZE]
+            })
+            .collect()
+    }
+
     #[test]
     fn create_header_has_correct_magic_and_flags() {
         let (header, _) = Envelope::create_header("pw", "rec").unwrap();
         assert_eq!(header.len(), HEADER_SIZE as usize);
-        assert_eq!(&header[OFF_MAGIC..OFF_MAGIC + 8], MAGIC);
-        assert_eq!(header[OFF_VERSION], VERSION);
-        assert_eq!(header[OFF_FLAGS], flags::PASS_ACTIVE | flags::REC_ACTIVE);
+        let block = Envelope::resolve_block(&header).unwrap();
+        assert_eq!(&block[OFF_MAGIC..OFF_MAGIC + MAGIC.len()], MAGIC);
+        assert_eq!(block[OFF_VERSION], VERSION);
+        assert_eq!(block[OFF_FLAGS], flags::PASS_ACTIVE | flags::REC_ACTIVE);
     }
 
     #[test]
     fn create_header_activates_both_slots_and_leaves_slot2_zero() {
         let (header, _) = Envelope::create_header("pw", "rec").unwrap();
-        assert_eq!(header[SLOT0_ACTIVE], SLOT_ACTIVE);
-        assert_eq!(header[SLOT1_ACTIVE], SLOT_ACTIVE);
-        assert_eq!(header[SLOT2_ACTIVE], 0);
-        assert!(header[SLOT2_OFFSET..].iter().all(|&b| b == 0));
+        let block = Envelope::resolve_block(&header).unwrap();
+        assert_eq!(block[SLOT0_ACTIVE], SLOT_ACTIVE);
+        assert_eq!(block[SLOT1_ACTIVE], SLOT_ACTIVE);
+        assert_eq!(block[SLOT2_ACTIVE], 0);
+        assert!(block[SLOT2_OFFSET..SLOT2_RESERVED_END]
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    /// 建库只写代块 A：generation 0、校验和有效；代块 B 全 0 因而必然被忽略。
+    #[test]
+    fn create_header_seals_block_a_and_leaves_block_b_zero() {
+        let (header, _) = Envelope::create_header("pw", "rec").unwrap();
+
+        assert_eq!(read_generation(&header[..BLOCK_SIZE]), INITIAL_GENERATION);
+        assert!(validate_block(&header[..BLOCK_SIZE]).is_ok());
+        assert!(header[BLOCK_SIZE..].iter().all(|&b| b == 0));
+        assert!(validate_block(&header[BLOCK_SIZE..]).is_err());
+
+        let active = Envelope::resolve_block(&header).unwrap();
+        assert_eq!(active.len(), BLOCK_SIZE);
+        assert!(std::ptr::eq(active.as_ptr(), header.as_ptr()));
     }
 
     #[test]
@@ -538,18 +732,78 @@ mod tests {
         ));
     }
 
+    /// 旧格式（`SEC_SQL3` / v0x03）没有代数块也没有校验和，必须被显式拒绝。
+    ///
+    /// 这次是干净断裂式升级：若旧文件被静默当成新格式解析，读到的会是
+    /// 一堆全零的"槽位"，最终表现为难以定位的认证失败，而不是清楚的格式错误。
+    #[test]
+    fn legacy_v3_header_is_rejected_not_misread() {
+        let mut header = vec![0u8; HEADER_SIZE as usize];
+        header[0..8].copy_from_slice(b"SEC_SQL3");
+        header[8] = 0x03;
+        header[9] = flags::PASS_ACTIVE | flags::REC_ACTIVE;
+
+        // 两个块都通不过校验，因此报的是"找不到有效头部块"而非"魔数错误"——
+        // 魔数错误只用于头部长度不足的情形。
+        assert!(matches!(
+            Envelope::validate_header(&header),
+            Err(VaultError::NoValidHeaderBlock)
+        ));
+        assert!(
+            Envelope::resolve_block(&header).is_err(),
+            "旧格式头部不得被解析出任何活动块"
+        );
+    }
+
     #[test]
     fn validate_header_rejects_bad_magic_and_short_buffer() {
         let (mut header, _) = Envelope::create_header("pw", "rec").unwrap();
-        header[0] ^= 0xff;
+        // 两个代块同时废掉，确保不是"另一块兜底"掩盖了坏魔数。
+        header.fill(0xa5);
         assert!(matches!(
             Envelope::validate_header(&header),
-            Err(VaultError::InvalidMagic)
+            Err(VaultError::NoValidHeaderBlock)
         ));
 
         // 短缓冲区必须报错而不是越界 panic。
         let (full, _) = Envelope::create_header("pw", "rec").unwrap();
-        assert!(Envelope::validate_header(&full[..100]).is_err());
+        assert!(matches!(
+            Envelope::validate_header(&full[..100]),
+            Err(VaultError::InvalidMagic)
+        ));
+    }
+
+    /// 两块全废时必须报错，绝不能 panic。
+    #[test]
+    fn both_blocks_invalid_returns_error_not_panic() {
+        let (header, _) = Envelope::create_header("pw", "rec").unwrap();
+        let mut corrupted = header.clone();
+        corrupted[..BLOCK_SIZE].fill(0x00);
+        corrupted[BLOCK_SIZE..].fill(0xff);
+
+        assert!(matches!(
+            Envelope::resolve_block(&corrupted),
+            Err(VaultError::NoValidHeaderBlock)
+        ));
+        assert!(Envelope::unlock_with_password(&corrupted, "pw").is_err());
+        assert!(Envelope::get_hardware_slot_info(&corrupted).is_err());
+    }
+
+    /// 校验和失配的块必须被丢弃，哪怕它的魔数和版本都正确。
+    #[test]
+    fn block_with_stale_checksum_is_discarded() {
+        let (header, _) = Envelope::create_header("pw", "rec").unwrap();
+        let mut corrupted = header.clone();
+        // 代块 B 写入合法内容但校验和留空——正是"整块写完但校验和没跟上"的形态。
+        corrupted[BLOCK_SIZE..BLOCK_SIZE + CHECKSUMMED_LEN]
+            .copy_from_slice(&header[..CHECKSUMMED_LEN]);
+        corrupted[BLOCK_SIZE + CHECKSUM_OFFSET..BLOCK_SIZE + BLOCK_SIZE].fill(0x00);
+
+        let active = Envelope::resolve_block(&corrupted).unwrap();
+        assert!(
+            std::ptr::eq(active.as_ptr(), corrupted.as_ptr()),
+            "必须回落到代块 A"
+        );
     }
 
     #[test]
@@ -560,15 +814,21 @@ mod tests {
         Envelope::change_password(&path, "old-pw", "new-pw").unwrap();
         let after = read_file(&path);
 
+        assert_eq!(before.len(), after.len(), "改密不得改变文件长度");
         // 数据区（4096 之后）必须逐字节不变——这是"改密零迁移"的实质。
         assert_eq!(
             before[HEADER_SIZE as usize..],
             after[HEADER_SIZE as usize..],
             "改密不得触碰数据区"
         );
-        // 头部除 Slot 0 外也不应变化。
-        assert_eq!(&before[..SLOT0_OFFSET], &after[..SLOT0_OFFSET]);
-        assert_eq!(&before[SLOT0_END..], &after[SLOT0_END..]);
+        // 4KB 头区里只有非活动代块 B 被改写；活动代块 A 原封不动。
+        assert_eq!(
+            changed_blocks(&before, &after),
+            vec![1],
+            "只有非活动代块可以被改写"
+        );
+        assert!(validate_block(&after[BLOCK_SIZE..]).is_ok());
+        assert_eq!(read_generation(&after[BLOCK_SIZE..]), 1);
 
         let _ = fs::remove_file(&path);
     }
@@ -605,22 +865,170 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    /// 就地写块不产生临时文件，也不做 rename：改密后目录里除金库本身不得有任何东西。
+    ///
+    /// 金库被放进一个独占子目录，避免与并行运行的其它测试互相干扰。
     #[test]
     fn atomic_write_leaves_no_temp_residue() {
-        let path = temp_vault("pw", "rec");
+        let dir = std::env::temp_dir().join(format!(
+            "sev-residue-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("建测试目录失败");
+        let path = dir.join("vault.db");
+        let (header, _dek) = Envelope::create_header("pw", "rec").expect("建头失败");
+        write_file(&path, &header);
+
         Envelope::change_password(&path, "pw", "pw2").unwrap();
 
-        let dir = path.parent().unwrap();
-        let stem = path.file_stem().unwrap().to_str().unwrap();
-        let prefix = format!(".{}.vault-tmp-", stem);
-        let residue: Vec<_> = fs::read_dir(dir)
-            .unwrap()
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("读目录失败")
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        assert_eq!(
+            entries,
+            vec!["vault.db".to_string()],
+            "不得留下任何临时文件残骸"
+        );
 
-        assert!(residue.is_empty(), "不得留下临时文件残骸: {:?}", residue);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 常数次改密之后，活动代块的 generation 必须恰好等于改密次数。
+    #[test]
+    fn generation_increases_monotonically_with_each_change() {
+        const CHANGES: usize = 5;
+        let path = temp_vault(&password_for(0), "rec");
+
+        for i in 0..CHANGES {
+            Envelope::change_password(&path, &password_for(i), &password_for(i + 1)).unwrap();
+            let header = read_file(&path);
+            let active = Envelope::resolve_block(&header).unwrap();
+            assert_eq!(
+                read_generation(active),
+                i as u32 + 1,
+                "第 {} 次改密后 generation 应为 {}",
+                i + 1,
+                i + 1
+            );
+        }
+
         let _ = fs::remove_file(&path);
+    }
+
+    fn password_for(index: usize) -> String {
+        format!("pw-{index}")
+    }
+
+    /// 连续改密必须在 A/B 两块之间交替，且被改写的正是上一次的**非活动**块。
+    #[test]
+    fn changes_alternate_between_the_two_blocks() {
+        let path = temp_vault(&password_for(0), "rec");
+        let mut previous = read_file(&path);
+        // 建库后只有代块 A 有效，活动块即 A。
+        assert!(validate_block(&previous[BLOCK_SIZE..]).is_err());
+
+        for i in 0..4 {
+            let expected_target = if i % 2 == 0 { 1 } else { 0 };
+
+            Envelope::change_password(&path, &password_for(i), &password_for(i + 1)).unwrap();
+            let current = read_file(&path);
+
+            assert_eq!(
+                changed_blocks(&previous, &current),
+                vec![expected_target],
+                "第 {} 次改密应只改写代块 {}",
+                i + 1,
+                expected_target
+            );
+            // 上一次的**非活动**块（也就是本次的目标块）承载了新内容；
+            // 上一次的**活动**块必须逐字节未动。
+            let previous_active = if i % 2 == 0 { 0 } else { 1 };
+            let start = previous_active * BLOCK_SIZE;
+            assert_eq!(
+                previous[start..start + BLOCK_SIZE],
+                current[start..start + BLOCK_SIZE],
+                "活动代块不得被改密触碰"
+            );
+            assert!(validate_block(&current[expected_target * BLOCK_SIZE..]).is_ok());
+
+            previous = current;
+        }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 模拟掉电：新一代块只写进去一部分，其余仍是上一代内容。
+    ///
+    /// 读端必须丢弃这个半写块、回落到仍然有效的旧块，旧密码继续可用。
+    #[test]
+    fn torn_block_write_falls_back_to_previous_generation() {
+        let path = temp_vault(&password_for(0), "rec");
+        // 第一次改密：B 变成 gen 1 的活动块，A 仍是 gen 0 的有效旧块。
+        Envelope::change_password(&path, &password_for(0), &password_for(1)).unwrap();
+
+        let mut bytes = read_file(&path);
+        // 模拟"下一次改密写到一半掉电"：把 gen 2 的内容前 1000 字节盖到代块 A 上，
+        // 剩下的槽位与校验和还是 gen 0 的。
+        let mut next_generation_block = [0u8; BLOCK_SIZE];
+        next_generation_block[..CHECKSUMMED_LEN]
+            .copy_from_slice(&bytes[BLOCK_SIZE..BLOCK_SIZE + CHECKSUMMED_LEN]);
+        write_generation(&mut next_generation_block, 2);
+        next_generation_block[SLOT0_SALT] ^= 0xff;
+        seal_block(&mut next_generation_block);
+
+        const TORN_PREFIX: usize = 1000;
+        bytes[..TORN_PREFIX].copy_from_slice(&next_generation_block[..TORN_PREFIX]);
+        write_file(&path, &bytes);
+
+        // 半写块校验失败，读端回落到代块 B（gen 1）。
+        let active = Envelope::resolve_block(&bytes).unwrap();
+        assert!(
+            std::ptr::eq(active.as_ptr(), bytes[BLOCK_SIZE..].as_ptr()),
+            "必须回落到未受影响的代块 B"
+        );
+        assert_eq!(read_generation(active), 1);
+        assert!(validate_block(&bytes[..BLOCK_SIZE]).is_err());
+
+        // 掉电前的密码依然能开库，掉电中引入的新密码不能。
+        assert!(Envelope::unlock_with_password(&bytes, &password_for(1)).is_ok());
+        assert!(Envelope::unlock_with_password(&bytes, &password_for(2)).is_err());
+        assert!(Envelope::unlock_with_recovery_key(&bytes, "rec").is_ok());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 常数时间证明：无论数据区有多少页，一次改密写入的字节数恒为一个代块。
+    #[test]
+    fn rotate_header_writes_exactly_one_block_regardless_of_file_size() {
+        const SMALL_PAGES: usize = 1;
+        const LARGE_PAGES: usize = 200;
+
+        let small = temp_vault_with_pages("pw", "rec", SMALL_PAGES);
+        let large = temp_vault_with_pages("pw", "rec", LARGE_PAGES);
+
+        let mut written = Vec::new();
+        for path in [&small, &large] {
+            let header = Envelope::read_header(path).unwrap();
+            let bytes = Envelope::rotate_header(path, &header, |_| {}).unwrap();
+            written.push(bytes);
+        }
+
+        assert_eq!(
+            written,
+            vec![BLOCK_SIZE, BLOCK_SIZE],
+            "改密写入量必须与数据库体积无关"
+        );
+        assert_eq!(
+            fs::metadata(&large).unwrap().len(),
+            HEADER_SIZE + LARGE_PAGES as u64 * PHYSICAL_PAGE_SIZE,
+            "就地写块不得改变文件长度"
+        );
+
+        let _ = fs::remove_file(&small);
+        let _ = fs::remove_file(&large);
     }
 
     #[test]
@@ -639,7 +1047,8 @@ mod tests {
         .unwrap();
 
         let header = read_file(&path);
-        assert_eq!(header[OFF_FLAGS] & flags::HW_ACTIVE, flags::HW_ACTIVE);
+        let block = Envelope::resolve_block(&header).unwrap();
+        assert_eq!(block[OFF_FLAGS] & flags::HW_ACTIVE, flags::HW_ACTIVE);
         let info = Envelope::get_hardware_slot_info(&header)
             .unwrap()
             .expect("应已激活");
@@ -649,7 +1058,11 @@ mod tests {
 
         Envelope::unbind_hardware_key(&path, "pw").unwrap();
         let header = read_file(&path);
-        assert_eq!(header[OFF_FLAGS] & flags::HW_ACTIVE, 0);
+        let block = Envelope::resolve_block(&header).unwrap();
+        assert_eq!(block[OFF_FLAGS] & flags::HW_ACTIVE, 0);
+        assert!(block[SLOT2_OFFSET..SLOT2_RESERVED_END]
+            .iter()
+            .all(|&b| b == 0));
         assert!(Envelope::get_hardware_slot_info(&header).unwrap().is_none());
 
         let _ = fs::remove_file(&path);
