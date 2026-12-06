@@ -17,8 +17,8 @@
 //!
 //! 所有偏移量以具名常量表达，避免散落的魔术数字。
 
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -287,7 +287,7 @@ impl Envelope {
     /// 无论数据库多大，耗时都在毫秒级；中途断电不会损坏数据库，
     /// 因为旧 Slot 0 在新 Slot 0 完整写入前仍然有效。
     pub fn change_password(path: &Path, old_pass: &str, new_pass: &str) -> Result<()> {
-        let (mut file, mut header) = Self::read_header_file(path)?;
+        let mut header = Self::read_header(path)?;
 
         let dek = Self::unlock_with_password(&header, old_pass)?;
 
@@ -300,12 +300,12 @@ impl Envelope {
         header[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&new_nonce);
         header[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&new_wrapped);
 
-        Self::write_header_file(&mut file, &header)
+        Self::write_header_atomic(path, &header)
     }
 
     /// 毫秒级重置紧急恢复码：仅就地重包装 Slot 1。
     pub fn change_recovery_key(path: &Path, password: &str, new_recovery_key: &str) -> Result<()> {
-        let (mut file, mut header) = Self::read_header_file(path)?;
+        let mut header = Self::read_header(path)?;
 
         let dek = Self::unlock_with_password(&header, password)?;
 
@@ -318,7 +318,7 @@ impl Envelope {
         header[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&new_nonce);
         header[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&new_wrapped);
 
-        Self::write_header_file(&mut file, &header)
+        Self::write_header_atomic(path, &header)
     }
 
     /// 使用硬件密钥解锁 Slot 2。
@@ -345,7 +345,7 @@ impl Envelope {
         key_id: &[u8; DEK_SIZE],
         hw_kek: &[u8; KEK_SIZE],
     ) -> Result<()> {
-        let (mut file, mut header) = Self::read_header_file(path)?;
+        let mut header = Self::read_header(path)?;
 
         let dek = Self::unlock_with_password(&header, password)?;
         let (nonce, wrapped) = Self::wrap_dek(hw_kek, &dek)?;
@@ -359,12 +359,12 @@ impl Envelope {
         header[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
         header[SLOT2_END..].fill(0);
 
-        Self::write_header_file(&mut file, &header)
+        Self::write_header_atomic(path, &header)
     }
 
     /// 解绑硬件槽：清除 HW_ACTIVE 标志并清零 Slot 2 物理区。
     pub fn unbind_hardware_key(path: &Path, password: &str) -> Result<()> {
-        let (mut file, mut header) = Self::read_header_file(path)?;
+        let mut header = Self::read_header(path)?;
 
         // 解绑属于特权操作，必须能用主密码验证权限。
         let _ = Self::unlock_with_password(&header, password)?;
@@ -372,7 +372,7 @@ impl Envelope {
         header[OFF_FLAGS] &= !flags::HW_ACTIVE;
         header[SLOT2_OFFSET..].fill(0);
 
-        Self::write_header_file(&mut file, &header)
+        Self::write_header_atomic(path, &header)
     }
 
     /// 读取 Slot 2 的硬件元信息；未激活时返回 `None`。
@@ -391,18 +391,245 @@ impl Envelope {
 
     // -- 内部文件读写辅助 ---------------------------------------------------
 
-    fn read_header_file(path: &Path) -> Result<(std::fs::File, Vec<u8>)> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    /// 读取并校验 4KB 头部信封。
+    fn read_header(path: &Path) -> Result<Vec<u8>> {
+        let mut file = OpenOptions::new().read(true).open(path)?;
         let mut header = vec![0u8; HEADER_SIZE as usize];
         file.read_exact(&mut header)?;
         Self::validate_header(&header)?;
-        Ok((file, header))
+        Ok(header)
     }
 
-    fn write_header_file(file: &mut std::fs::File, header: &[u8]) -> Result<()> {
-        file.seek(SeekFrom::Start(0))?;
+    /// 以「临时文件 + fsync + 原子 rename」落盘头部信封。
+    ///
+    /// 直接就地覆写 4KB 会在掉电时留下半新半旧的头部——Slot 0 的 salt/nonce/密文
+    /// 三者若不同步，DEK 将永久无法解出，整库报废。这里的写入序列是：
+    ///
+    /// 1. 在**同目录**写临时文件（必须同目录，否则跨文件系统 rename 不再是原子操作）；
+    /// 2. `sync_all` 把数据与元数据刷到磁盘；
+    /// 3. `rename` 原子替换目标文件——任一时刻目标要么是旧头部要么是新头部；
+    /// 4. `sync_all` 目录，确保 rename 这个目录项变更本身也落盘。
+    ///
+    /// 第 4 步容易被漏掉：没有它，rename 可能仍停留在页缓存里，掉电后目标文件
+    /// 会退回旧内容甚至消失。
+    fn write_header_atomic(path: &Path, header: &[u8]) -> Result<()> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vault");
+        // 以进程号区分，避免同进程内的并发操作互相覆盖临时文件。
+        let tmp_path = dir.join(format!(".{}.vault-tmp-{}", stem, std::process::id()));
+
+        let result = Self::write_tmp_and_rename(&tmp_path, path, header);
+
+        // 无论成功与否都不留残骸：rename 成功后临时文件已不存在，删除会报错，忽略即可。
+        let _ = fs::remove_file(&tmp_path);
+        result
+    }
+
+    fn write_tmp_and_rename(tmp_path: &Path, path: &Path, header: &[u8]) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp_path)?;
+
         file.write_all(header)?;
         file.flush()?;
+        // 先刷数据再 rename，否则 rename 之后数据可能还没落盘。
+        file.sync_all()?;
+        drop(file);
+
+        fs::rename(tmp_path, path)?;
+
+        // 刷目录，让 rename 的目录项变更持久化。
+        if let Ok(dir) = File::open(path.parent().unwrap_or_else(|| Path::new(".")).join(".")) {
+            let _ = dir.sync_all();
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// 在系统临时目录下建一个带信封头的测试文件，返回路径。
+    fn temp_vault(password: &str, recovery: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "sev-envelope-test-{}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            n
+        ));
+
+        let (header, _dek) = Envelope::create_header(password, recovery).expect("建头失败");
+        // 追加一段"数据区"，用于验证改密不触碰它。
+        let mut body = header.clone();
+        body.extend_from_slice(b"ENCRYPTED-REGION-SENTINEL");
+        fs::write(&path, &body).expect("写测试文件失败");
+        path
+    }
+
+    fn read_file(path: &Path) -> Vec<u8> {
+        fs::read(path).expect("读测试文件失败")
+    }
+
+    #[test]
+    fn create_header_has_correct_magic_and_flags() {
+        let (header, _) = Envelope::create_header("pw", "rec").unwrap();
+        assert_eq!(header.len(), HEADER_SIZE as usize);
+        assert_eq!(&header[OFF_MAGIC..OFF_MAGIC + 8], MAGIC);
+        assert_eq!(header[OFF_VERSION], VERSION);
+        assert_eq!(header[OFF_FLAGS], flags::PASS_ACTIVE | flags::REC_ACTIVE);
+    }
+
+    #[test]
+    fn create_header_activates_both_slots_and_leaves_slot2_zero() {
+        let (header, _) = Envelope::create_header("pw", "rec").unwrap();
+        assert_eq!(header[SLOT0_ACTIVE], SLOT_ACTIVE);
+        assert_eq!(header[SLOT1_ACTIVE], SLOT_ACTIVE);
+        assert_eq!(header[SLOT2_ACTIVE], 0);
+        assert!(header[SLOT2_OFFSET..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn both_slots_wrap_the_same_dek() {
+        let (header, dek) = Envelope::create_header("pw", "rec").unwrap();
+        let from_pass = Envelope::unlock_with_password(&header, "pw").unwrap();
+        let from_rec = Envelope::unlock_with_recovery_key(&header, "rec").unwrap();
+        assert_eq!(&*from_pass, &*dek);
+        assert_eq!(&*from_rec, &*dek, "两个槽位必须解出同一份 DEK");
+    }
+
+    #[test]
+    fn wrong_password_is_rejected() {
+        let (header, _) = Envelope::create_header("right", "rec").unwrap();
+        assert!(matches!(
+            Envelope::unlock_with_password(&header, "wrong"),
+            Err(VaultError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn validate_header_rejects_bad_magic_and_short_buffer() {
+        let (mut header, _) = Envelope::create_header("pw", "rec").unwrap();
+        header[0] ^= 0xff;
+        assert!(matches!(
+            Envelope::validate_header(&header),
+            Err(VaultError::InvalidMagic)
+        ));
+
+        // 短缓冲区必须报错而不是越界 panic。
+        let (full, _) = Envelope::create_header("pw", "rec").unwrap();
+        assert!(Envelope::validate_header(&full[..100]).is_err());
+    }
+
+    #[test]
+    fn change_password_preserves_data_region() {
+        let path = temp_vault("old-pw", "rec");
+        let before = read_file(&path);
+
+        Envelope::change_password(&path, "old-pw", "new-pw").unwrap();
+        let after = read_file(&path);
+
+        // 数据区（4096 之后）必须逐字节不变——这是"改密零迁移"的实质。
+        assert_eq!(
+            before[HEADER_SIZE as usize..],
+            after[HEADER_SIZE as usize..],
+            "改密不得触碰数据区"
+        );
+        // 头部除 Slot 0 外也不应变化。
+        assert_eq!(&before[..SLOT0_OFFSET], &after[..SLOT0_OFFSET]);
+        assert_eq!(&before[SLOT0_END..], &after[SLOT0_END..]);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn change_password_rotates_access() {
+        let path = temp_vault("old-pw", "rec");
+
+        Envelope::change_password(&path, "old-pw", "new-pw").unwrap();
+
+        let header = read_file(&path);
+        assert!(
+            Envelope::unlock_with_password(&header, "new-pw").is_ok(),
+            "新密码必须能解开"
+        );
+        assert!(
+            Envelope::unlock_with_password(&header, "old-pw").is_err(),
+            "旧密码必须失效"
+        );
+        // 恢复码不受改密影响，仍指向同一份 DEK。
+        assert!(Envelope::unlock_with_recovery_key(&header, "rec").is_ok());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn change_password_with_wrong_old_password_leaves_file_untouched() {
+        let path = temp_vault("old-pw", "rec");
+        let before = read_file(&path);
+
+        assert!(Envelope::change_password(&path, "wrong", "new-pw").is_err());
+        assert_eq!(read_file(&path), before, "失败时不得改动文件");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_residue() {
+        let path = temp_vault("pw", "rec");
+        Envelope::change_password(&path, "pw", "pw2").unwrap();
+
+        let dir = path.parent().unwrap();
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let prefix = format!(".{}.vault-tmp-", stem);
+        let residue: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+
+        assert!(residue.is_empty(), "不得留下临时文件残骸: {:?}", residue);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hardware_slot_lifecycle() {
+        let path = temp_vault("pw", "rec");
+        let key_id = [0x77u8; DEK_SIZE];
+        let hw_kek = [0x5au8; KEK_SIZE];
+
+        Envelope::bind_hardware_key(&path, "pw", hardware_providers::APPLE_KEYCHAIN, &key_id, &hw_kek)
+            .unwrap();
+
+        let header = read_file(&path);
+        assert_eq!(header[OFF_FLAGS] & flags::HW_ACTIVE, flags::HW_ACTIVE);
+        let info = Envelope::get_hardware_slot_info(&header).unwrap().expect("应已激活");
+        assert_eq!(info.provider, hardware_providers::APPLE_KEYCHAIN);
+        assert_eq!(info.key_id, key_id);
+        assert!(Envelope::unlock_with_hardware(&header, &hw_kek).is_ok());
+
+        Envelope::unbind_hardware_key(&path, "pw").unwrap();
+        let header = read_file(&path);
+        assert_eq!(header[OFF_FLAGS] & flags::HW_ACTIVE, 0);
+        assert!(Envelope::get_hardware_slot_info(&header).unwrap().is_none());
+
+        let _ = fs::remove_file(&path);
     }
 }
