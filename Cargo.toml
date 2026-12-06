@@ -13,11 +13,18 @@ path = "src/main.rs"
 
 [features]
 default = []
+# 启用 macOS 原生 Keychain Services / Security.framework 对接。
+# 未启用时 MacKeychainProvider 退化为进程内模拟存储，仅供测试。
+# 锁定 3.x：4.x 把 get_password/set_password 换成了 get_secret/set_secret。
 keychain = ["dep:keyring"]
 
 [dependencies]
-# SQLite 纯 Rust 绑定，开启 bundled 使用内置 C 源码编译
+# SQLite 绑定。bundled 会编译内置的 C 版 SQLite amalgamation：
+# 加密层是纯 Rust，但 SQLite 引擎本体不是，见 design.md 的说明修正。
 rusqlite = { version = "0.31", features = ["bundled"] }
+
+# 系统钥匙串（仅 keychain feature 下编译）
+keyring = { version = "3.6", optional = true }
 
 # SQLite 虚拟文件系统抽象
 sqlite-vfs = "0.2"
@@ -25,5 +32,7 @@ sqlite-vfs = "0.2"
 # 密码学组件
 argon2 = "0.5"
 chacha20poly1305 = { version = "0.10", features = ["alloc"] }
+# BIP-39 恢复码的 8-bit 校验和依赖 SHA-256
+sha2 = "0.10"
 rand = "0.8"
 zeroize = { version = "1.7", features = ["zeroize_derive"] }

@@ -27,8 +27,11 @@ pub use envelope::{
 pub use error::{Result, VaultError};
 pub use hardware::{
     HardwareProvider, KeychainProvider, MacKeychainProvider, MockHardwareProvider,
-    PlatformKeychainProvider, WinKeychainProvider,
+    PlatformKeychainProvider,
 };
+// Windows 凭据管理器提供商仅在 Windows 上存在（当前为未实现骨架）。
+#[cfg(target_os = "windows")]
+pub use hardware::WinKeychainProvider;
 pub use recovery::RecoveryKey;
 pub use vault::Vault;
 pub use vfs::{ensure_vfs_registered, EncryptedVfs, KeyStore, VFS_NAME};

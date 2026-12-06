@@ -1,0 +1,141 @@
+//! 硬件安全提供商抽象。
+//!
+//! 通过 [`HardwareProvider`] trait 把 Slot 2 的密钥存储与具体芯片/钥匙串实现解耦，
+//! 使上层 [`crate::vault`] 不依赖任何平台 API，并让 [`MockHardwareProvider`]
+//! 能够支撑单元测试与故障注入。
+//!
+//! # 平台支持
+//!
+//! | 提供商 | 平台 | 状态 |
+//! |---|---|---|
+//! | [`MacKeychainProvider`] | macOS Keychain / Touch ID | 原生（需 `keychain` feature）或模拟 |
+//! | [`WinKeychainProvider`] | Windows 凭据管理器 / DPAPI | 仅骨架，未实现 |
+//! | [`MockHardwareProvider`] | 全平台 | 完整，用于测试 |
+//!
+//! Linux TPM 2.0 与 macOS Secure Enclave 尚未实现，仅在
+//! [`crate::envelope::hardware_providers`] 中保留标识位。
+
+mod mac_keychain;
+mod mock;
+
+#[cfg(target_os = "windows")]
+mod win_keychain;
+
+pub use mac_keychain::MacKeychainProvider;
+pub use mock::MockHardwareProvider;
+
+#[cfg(target_os = "windows")]
+pub use win_keychain::WinKeychainProvider;
+
+use crate::envelope::DEK_SIZE;
+use crate::error::Result;
+use zeroize::Zeroizing;
+
+/// 硬件安全密钥提供商。
+///
+/// 实现必须是 [`Send + Sync`]，以便在多线程下共享同一个 provider 实例。
+///
+/// 约定：
+/// - [`HardwareProvider::get_or_create_key`] 幂等：同一 `key_id` 重复调用必须返回同一把密钥。
+/// - [`HardwareProvider::get_key`] 在密钥不存在时返回
+///   [`VaultError::HardwareKeyNotFound`](crate::error::VaultError::HardwareKeyNotFound)，
+///   而不是静默生成新密钥——否则会把"换机器打开"误判成"密钥丢失"。
+pub trait HardwareProvider: Send + Sync {
+    /// 提供商标识，取值见 [`crate::envelope::hardware_providers`]。
+    ///
+    /// 该字节写入信封头 Slot 2 的 Provider 字段，用于打开时校验提供商是否匹配。
+    fn provider_id(&self) -> u8;
+
+    /// 人类可读的提供商名称，用于诊断信息与日志。
+    fn name(&self) -> &'static str;
+
+    /// 取回 `key_id` 对应的密钥；不存在时生成并封存一把新密钥。
+    fn get_or_create_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>>;
+
+    /// 仅取回已存在的密钥，不存在则报错。
+    fn get_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>>;
+
+    /// 从硬件安全存储中销毁密钥。
+    fn delete_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<()>;
+}
+
+/// 把字节串编码为小写十六进制字符串。
+///
+/// 钥匙串接口只接受文本，因此密钥在封存前需转为十六进制。
+pub fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// 把十六进制字符串解码为字节串；输入非法时返回 `None`。
+///
+/// 大小写不敏感，且要求长度为偶数。
+pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+/// 平台自适应的钥匙串提供商别名。
+///
+/// 按目标操作系统解析为原生实现；在不支持原生钥匙串的平台上退化为
+/// [`MockHardwareProvider`]，仅用于让上层代码可编译与可测试。
+#[cfg(target_os = "macos")]
+pub type PlatformKeychainProvider = MacKeychainProvider;
+
+/// 平台自适应的钥匙串提供商别名（Windows）。
+#[cfg(target_os = "windows")]
+pub type PlatformKeychainProvider = WinKeychainProvider;
+
+/// 平台自适应的钥匙串提供商别名（其他平台，退化为模拟实现）。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub type PlatformKeychainProvider = MockHardwareProvider;
+
+/// [`PlatformKeychainProvider`] 的同义别名，供偏好该命名的调用方使用。
+pub type KeychainProvider = PlatformKeychainProvider;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trip() {
+        let bytes = [0x00u8, 0x0f, 0x1a, 0xff, 0x7f, 0x80];
+        let hex = to_hex(&bytes);
+        assert_eq!(hex, "000f1aff7f80");
+        assert_eq!(from_hex(&hex), Some(bytes.to_vec()));
+    }
+
+    #[test]
+    fn from_hex_is_case_insensitive() {
+        assert_eq!(from_hex("00FF"), Some(vec![0x00, 0xff]));
+        assert_eq!(from_hex("00ff"), Some(vec![0x00, 0xff]));
+    }
+
+    #[test]
+    fn from_hex_rejects_malformed_input() {
+        // 奇数长度
+        assert_eq!(from_hex("0"), None);
+        // 非法字符
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(from_hex("0g"), None);
+    }
+
+    #[test]
+    fn empty_input_round_trips() {
+        assert_eq!(to_hex(&[]), "");
+        assert_eq!(from_hex(""), Some(vec![]));
+    }
+}
