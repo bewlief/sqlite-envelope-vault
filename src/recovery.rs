@@ -27,8 +27,8 @@ const ENTROPY_BYTES: usize = 32;
 
 /// Crockford Base32 字符集，排除易混淆的 `I` `L` `O` `U`。
 const CROCKFORD_BASE32: [char; 32] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
-    'J', 'K', 'M', 'N', 'P', 'Q', 'R', 'S', 'T', 'V', 'W', 'X', 'Y', 'Z',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J',
+    'K', 'M', 'N', 'P', 'Q', 'R', 'S', 'T', 'V', 'W', 'X', 'Y', 'Z',
 ];
 
 /// FileVault 短码的字符数（不含分隔符）。
@@ -113,16 +113,13 @@ impl RecoveryKey {
         for (i, &c) in chars.iter().enumerate() {
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
-            let pos = CHINESE_WORDS
-                .iter()
-                .position(|w| *w == s)
-                .ok_or_else(|| {
-                    VaultError::InvalidRecoveryKey(format!(
-                        "第 {} 个汉字 '{}' 不在标准 2048 字词表中",
-                        i + 1,
-                        c
-                    ))
-                })?;
+            let pos = CHINESE_WORDS.iter().position(|w| *w == s).ok_or_else(|| {
+                VaultError::InvalidRecoveryKey(format!(
+                    "第 {} 个汉字 '{}' 不在标准 2048 字词表中",
+                    i + 1,
+                    c
+                ))
+            })?;
             indices[i] = pos as u16;
         }
 
@@ -318,7 +315,10 @@ impl RecoveryKey {
     }
 
     fn crockford_checksum(chars: &[char]) -> usize {
-        let values: Vec<usize> = chars.iter().filter_map(|&c| Self::crockford_char_value(c)).collect();
+        let values: Vec<usize> = chars
+            .iter()
+            .filter_map(|&c| Self::crockford_char_value(c))
+            .collect();
         Self::crockford_checksum_values(&values)
     }
 
@@ -386,17 +386,17 @@ mod tests {
         assert_eq!(
             RecoveryKey::sha256(b""),
             [
-                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99,
-                0x6f, 0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95,
-                0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55,
             ]
         );
         assert_eq!(
             RecoveryKey::sha256(b"abc"),
             [
-                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d,
-                0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10,
-                0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
             ]
         );
     }
@@ -467,7 +467,8 @@ mod tests {
     #[test]
     fn chinese_24_words_round_trip() {
         let phrase = RecoveryKey::generate_bip39_chinese_24();
-        assert_eq!(phrase.chars().count(), BIP39_WORD_COUNT);
+        // 生成器输出空格分隔，因此要数"词"而不是数"字符"。
+        assert_eq!(phrase.split(' ').count(), BIP39_WORD_COUNT);
         RecoveryKey::validate_bip39_chinese_24(&phrase).expect("生成的中文救灾码必须自校验通过");
     }
 
@@ -491,11 +492,25 @@ mod tests {
     fn chinese_rejects_one_wrong_char() {
         let phrase = RecoveryKey::generate_bip39_chinese_24();
         let mut chars: Vec<char> = phrase.chars().collect();
+
+        // 只改第一个**汉字**，保留原有的空格分隔结构。
+        // 若把分隔符也一并吃掉，字符数会变成 46，校验会在"字数不符"这一步
+        // 就返回，根本走不到校验和逻辑——测试会因为错误的原因而通过。
+        let target = chars
+            .iter()
+            .position(|c| !c.is_whitespace())
+            .expect("生成的救灾码至少应有一个非空白字符");
+
         let first = CHINESE_WORDS[0].chars().next().unwrap();
         let alt = CHINESE_WORDS[1].chars().next().unwrap();
-        chars[0] = if chars[0] == first { alt } else { first };
+        chars[target] = if chars[target] == first { alt } else { first };
 
         let joined: String = chars.into_iter().collect();
+        assert_eq!(
+            joined.chars().filter(|c| !c.is_whitespace()).count(),
+            24,
+            "前置条件：改动后仍应是 24 字，否则测的是字数校验而非校验和"
+        );
         assert!(
             RecoveryKey::validate_bip39_chinese_24(&joined).is_err(),
             "改一个字必须被校验和拒绝"

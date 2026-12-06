@@ -123,7 +123,7 @@ impl MacKeychainProvider {
         let entry = keyring::Entry::new(KEYRING_SERVICE, account)
             .map_err(|e| VaultError::HardwareError(format!("macOS Keychain 初始化失败: {}", e)))?;
         entry
-            .set_password(&to_hex(key))
+            .set_password(&to_hex(&**key))
             .map_err(|e| VaultError::HardwareError(format!("封存至 macOS Keychain 失败: {}", e)))?;
         Ok(())
     }
@@ -174,7 +174,10 @@ impl HardwareProvider for MacKeychainProvider {
 
         #[cfg(not(all(target_os = "macos", feature = "keychain")))]
         {
-            let mut store = self.fallback_store.write().map_err(|_| Self::lock_error())?;
+            let mut store = self
+                .fallback_store
+                .write()
+                .map_err(|_| Self::lock_error())?;
             if let Some(existing) = store.get(&account) {
                 return Ok(Zeroizing::new(**existing));
             }
@@ -214,7 +217,10 @@ impl HardwareProvider for MacKeychainProvider {
 
         #[cfg(not(all(target_os = "macos", feature = "keychain")))]
         {
-            let mut store = self.fallback_store.write().map_err(|_| Self::lock_error())?;
+            let mut store = self
+                .fallback_store
+                .write()
+                .map_err(|_| Self::lock_error())?;
             store.remove(&account);
             Ok(())
         }
@@ -263,7 +269,10 @@ mod tests {
     fn get_key_reports_missing_without_creating() {
         let p = MacKeychainProvider::new("com.example.app.vault.test2");
         let id = [0x22u8; DEK_SIZE];
-        assert!(matches!(p.get_key(&id), Err(VaultError::HardwareKeyNotFound)));
+        assert!(matches!(
+            p.get_key(&id),
+            Err(VaultError::HardwareKeyNotFound)
+        ));
     }
 
     #[test]
@@ -272,6 +281,9 @@ mod tests {
         let id = [0x33u8; DEK_SIZE];
         p.get_or_create_key(&id).unwrap();
         p.delete_key(&id).unwrap();
-        assert!(matches!(p.get_key(&id), Err(VaultError::HardwareKeyNotFound)));
+        assert!(matches!(
+            p.get_key(&id),
+            Err(VaultError::HardwareKeyNotFound)
+        ));
     }
 }

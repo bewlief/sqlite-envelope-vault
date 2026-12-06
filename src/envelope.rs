@@ -18,11 +18,11 @@
 //! 所有偏移量以具名常量表达，避免散落的魔术数字。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::{aead::Aead, KeyInit, Key, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
 use rand::RngCore;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -76,6 +76,8 @@ const SLOT0_ACTIVE: usize = SLOT0_OFFSET;
 const SLOT0_SALT: usize = SLOT0_OFFSET + 1;
 const SLOT0_NONCE: usize = SLOT0_SALT + SALT_SIZE;
 const SLOT0_WRAPPED: usize = SLOT0_NONCE + NONCE_SIZE;
+// 槽位结束偏移仅用于测试中断言"改密只影响 Slot 0"，非测试构建下未被引用。
+#[allow(dead_code)]
 const SLOT0_END: usize = SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE;
 
 /// Slot 1（紧急恢复槽）起始偏移，占用 144..272。
@@ -84,6 +86,7 @@ const SLOT1_ACTIVE: usize = SLOT1_OFFSET;
 const SLOT1_SALT: usize = SLOT1_OFFSET + 1;
 const SLOT1_NONCE: usize = SLOT1_SALT + SALT_SIZE;
 const SLOT1_WRAPPED: usize = SLOT1_NONCE + NONCE_SIZE;
+#[allow(dead_code)]
 const SLOT1_END: usize = SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE;
 
 /// Slot 2（硬件安全槽）起始偏移，占用 272..528。
@@ -140,9 +143,13 @@ impl Envelope {
     /// 返回值包裹在 [`Zeroizing`] 中，作用域退出即从内存清零。
     pub fn derive_kek(secret: &str, salt: &[u8]) -> Result<Zeroizing<[u8; KEK_SIZE]>> {
         let mut kek = [0u8; KEK_SIZE];
-        let params =
-            Params::new(ARGON2_MEMORY_KIB, ARGON2_ITERATIONS, ARGON2_LANES, Some(KEK_SIZE))
-                .map_err(|e| VaultError::KdfError(e.to_string()))?;
+        let params = Params::new(
+            ARGON2_MEMORY_KIB,
+            ARGON2_ITERATIONS,
+            ARGON2_LANES,
+            Some(KEK_SIZE),
+        )
+        .map_err(|e| VaultError::KdfError(e.to_string()))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         argon2
             .hash_password_into(secret.as_bytes(), salt, &mut kek)
@@ -237,20 +244,21 @@ impl Envelope {
         header[SLOT0_ACTIVE] = SLOT_ACTIVE;
         header[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(&salt_pass);
         header[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&nonce_pass);
-        header[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE]
-            .copy_from_slice(&wrapped_pass);
+        header[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped_pass);
 
         header[SLOT1_ACTIVE] = SLOT_ACTIVE;
         header[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(&salt_rec);
         header[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&nonce_rec);
-        header[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE]
-            .copy_from_slice(&wrapped_rec);
+        header[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped_rec);
 
         Ok((header, dek))
     }
 
     /// 使用主密码解锁 Slot 0。
-    pub fn unlock_with_password(header: &[u8], password: &str) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+    pub fn unlock_with_password(
+        header: &[u8],
+        password: &str,
+    ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
         Self::validate_header(header)?;
         if header[SLOT0_ACTIVE] != SLOT_ACTIVE {
             return Err(VaultError::SlotInactive("Password slot (Slot 0)"));
@@ -282,10 +290,11 @@ impl Envelope {
         Self::unwrap_dek(&kek, nonce, wrapped)
     }
 
-    /// 毫秒级无损改密：仅就地重包装 Slot 0，数据区零迁移。
+    /// 无损改密：仅重包装 Slot 0，数据区不做任何重新加密。
     ///
-    /// 无论数据库多大，耗时都在毫秒级；中途断电不会损坏数据库，
-    /// 因为旧 Slot 0 在新 Slot 0 完整写入前仍然有效。
+    /// 数据区只是逐字节搬运到临时文件再原子 rename 回来，因此**耗时与数据库体积
+    /// 成正比**，不是常数时间；换来的是"中途断电不会损坏数据库"——任一时刻目标
+    /// 文件要么是旧头部+旧数据区，要么是新头部+同一份数据区。
     pub fn change_password(path: &Path, old_pass: &str, new_pass: &str) -> Result<()> {
         let mut header = Self::read_header(path)?;
 
@@ -303,7 +312,7 @@ impl Envelope {
         Self::write_header_atomic(path, &header)
     }
 
-    /// 毫秒级重置紧急恢复码：仅就地重包装 Slot 1。
+    /// 重置紧急恢复码：仅重包装 Slot 1，数据区不做任何重新加密。
     pub fn change_recovery_key(path: &Path, password: &str, new_recovery_key: &str) -> Result<()> {
         let mut header = Self::read_header(path)?;
 
@@ -418,10 +427,7 @@ impl Envelope {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("vault");
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("vault");
         // 以进程号区分，避免同进程内的并发操作互相覆盖临时文件。
         let tmp_path = dir.join(format!(".{}.vault-tmp-{}", stem, std::process::id()));
 
@@ -433,17 +439,25 @@ impl Envelope {
     }
 
     fn write_tmp_and_rename(tmp_path: &Path, path: &Path, header: &[u8]) -> Result<()> {
-        let mut file = OpenOptions::new()
+        // 临时文件必须是「新头部 + 原样搬运的数据区」。只写头部的话，rename 之后
+        // 整个文件会缩回 4096 字节，4096 之后的加密数据被整段截掉。
+        let mut source = File::open(path)?;
+        let mut tmp = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(tmp_path)?;
 
-        file.write_all(header)?;
-        file.flush()?;
+        tmp.write_all(header)?;
+        // 数据区不做任何重新加密，只是逐字节搬运；游标与临时文件写入量保持同步。
+        source.seek(SeekFrom::Start(header.len() as u64))?;
+        io::copy(&mut source, &mut tmp)?;
+
+        tmp.flush()?;
         // 先刷数据再 rename，否则 rename 之后数据可能还没落盘。
-        file.sync_all()?;
-        drop(file);
+        tmp.sync_all()?;
+        drop(tmp);
+        drop(source);
 
         fs::rename(tmp_path, path)?;
 
@@ -615,12 +629,20 @@ mod tests {
         let key_id = [0x77u8; DEK_SIZE];
         let hw_kek = [0x5au8; KEK_SIZE];
 
-        Envelope::bind_hardware_key(&path, "pw", hardware_providers::APPLE_KEYCHAIN, &key_id, &hw_kek)
-            .unwrap();
+        Envelope::bind_hardware_key(
+            &path,
+            "pw",
+            hardware_providers::APPLE_KEYCHAIN,
+            &key_id,
+            &hw_kek,
+        )
+        .unwrap();
 
         let header = read_file(&path);
         assert_eq!(header[OFF_FLAGS] & flags::HW_ACTIVE, flags::HW_ACTIVE);
-        let info = Envelope::get_hardware_slot_info(&header).unwrap().expect("应已激活");
+        let info = Envelope::get_hardware_slot_info(&header)
+            .unwrap()
+            .expect("应已激活");
         assert_eq!(info.provider, hardware_providers::APPLE_KEYCHAIN);
         assert_eq!(info.key_id, key_id);
         assert!(Envelope::unlock_with_hardware(&header, &hw_kek).is_ok());

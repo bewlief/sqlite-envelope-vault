@@ -185,7 +185,10 @@ mod tests {
     fn get_key_reports_missing_without_creating() {
         let p = MockHardwareProvider::mock_keychain();
         let id = [0x22u8; DEK_SIZE];
-        assert!(matches!(p.get_key(&id), Err(VaultError::HardwareKeyNotFound)));
+        assert!(matches!(
+            p.get_key(&id),
+            Err(VaultError::HardwareKeyNotFound)
+        ));
         assert!(!p.has_key(&id), "get_key 不得隐式创建密钥");
     }
 

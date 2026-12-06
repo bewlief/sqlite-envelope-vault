@@ -37,7 +37,10 @@ impl fmt::Display for VaultError {
             Self::UnsupportedVersion(v) => write!(f, "Unsupported vault format version: {}", v),
             Self::SlotInactive(slot) => write!(f, "Key slot is inactive: {}", slot),
             Self::AuthenticationFailed => {
-                write!(f, "Authentication failed: invalid password/key or corrupted data")
+                write!(
+                    f,
+                    "Authentication failed: invalid password/key or corrupted data"
+                )
             }
             Self::KdfError(msg) => write!(f, "Key derivation error: {}", msg),
             Self::DatabaseNotFound => write!(f, "Database file does not exist"),
