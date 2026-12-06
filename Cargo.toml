@@ -11,6 +11,11 @@ path = "src/lib.rs"
 name = "sqlite-envelope-vault"
 path = "src/main.rs"
 
+# 信封加密数据库的命令行查看工具
+[[bin]]
+name = "sev"
+path = "src/bin/sev.rs"
+
 [features]
 default = []
 # 启用 macOS 原生 Keychain Services / Security.framework 对接。

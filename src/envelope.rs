@@ -215,7 +215,11 @@ fn seal_block(block: &mut [u8]) {
 }
 
 /// 校验单个代块：魔数、版本与校验和。通过时返回其 generation。
-fn validate_block(block: &[u8]) -> Result<u32> {
+/// 校验单个 2048 字节代数块，返回其 generation。
+///
+/// 公开给诊断工具使用：[`Self::resolve_block`] 只回答"哪一块是活动块"，
+/// 而排查损坏文件时需要逐块判断有效性，且不能依赖块的顺序。
+pub fn validate_block(block: &[u8]) -> Result<u32> {
     if block.len() < BLOCK_SIZE {
         return Err(VaultError::InvalidMagic);
     }
