@@ -1,0 +1,29 @@
+[package]
+name = "sqlite-envelope-vault"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sqlite_envelope_vault"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sqlite-envelope-vault"
+path = "src/main.rs"
+
+[features]
+default = []
+keychain = ["dep:keyring"]
+
+[dependencies]
+# SQLite 纯 Rust 绑定，开启 bundled 使用内置 C 源码编译
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# SQLite 虚拟文件系统抽象
+sqlite-vfs = "0.2"
+
+# 密码学组件
+argon2 = "0.5"
+chacha20poly1305 = { version = "0.10", features = ["alloc"] }
+rand = "0.8"
+zeroize = { version = "1.7", features = ["zeroize_derive"] }
