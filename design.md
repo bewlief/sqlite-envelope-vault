@@ -14,7 +14,11 @@
     *   采用 192-bit (24 字节) 扩展 Nonce，彻底消除高频重写场景下的随机 Nonce 碰撞风险。
     *   **AAD 页码强绑定**：每一页加密均注入物理页码 (大端序) 作为附加认证数据 (AAD)，物理调换页面将 100% 触发验签熔断。
 *   **窗口化切片 I/O (零 Panic)**：底层 VFS 完整支持 SQLite 100 字节 Header 读取与非对齐子切片 I/O，杜绝切片长度不匹配崩溃。
-*   **全封闭防泄露策略**：默认强制内存日志模式 (`journal_mode = MEMORY`, `temp_store = MEMORY`)，彻底杜绝回滚日志与临时表明文落盘。
+*   **全封闭防泄露策略**：默认强制内存日志模式 (`journal_mode = MEMORY`, `temp_store = MEMORY`)，杜绝回滚日志与临时表明文落盘。
+    *   ⚠️ 该承诺**依赖调用方不修改这两个 pragma**。VFS 明确不加密非主库文件，
+        应用一旦改用 `journal_mode = DELETE`，回滚日志会以明文落盘（实测
+        12MB、权限 `0644`）。已接受的代价与备选方案见
+        [ADR-0001](docs/decisions/0001-journal-mode-memory.md)。
 *   **高度可扩展、可测试的硬件抽象**：通过 `HardwareProvider` Trait 解耦具体的底层芯片实现，并内置 `MockHardwareProvider` 支撑单元测试与故障注入测试。
 *   **内存生命周期保护**：密钥与解密中间状态由 `zeroize::Zeroizing` 严格管理，作用域退出或连接关闭时自动清零。
 
