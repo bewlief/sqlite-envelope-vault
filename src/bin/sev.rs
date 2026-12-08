@@ -35,7 +35,7 @@ use std::process::ExitCode;
 use rusqlite::Connection;
 // 这些常量定义在 envelope 模块中，crate 根只 re-export 了其中一部分。
 use sqlite_envelope_vault::envelope::{BLOCK_COUNT, BLOCK_SIZE, MAGIC, VERSION};
-use sqlite_envelope_vault::{Envelope, HEADER_SIZE};
+use sqlite_envelope_vault::{Envelope, RecoveryKey, HEADER_SIZE};
 
 /// 用法错误。
 const EXIT_USAGE: u8 = 1;
@@ -101,6 +101,7 @@ struct Args {
     action: Action,
     file: PathBuf,
     password: PasswordSource,
+    recovery: Option<RecoverySource>,
     sql_file: Option<PathBuf>,
     reveal_keys: bool,
 }
@@ -108,6 +109,7 @@ struct Args {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Check,
+    Create,
     Ddl,
     Query,
 }
@@ -119,6 +121,12 @@ enum PasswordSource {
     Stdin,
     /// 交互提示后从标准输入读取。
     Prompt,
+}
+
+/// 救灾码来源。不给出时由本工具生成一个 BIP-39 24 词救灾码。
+enum RecoverySource {
+    Arg(String),
+    Stdin,
 }
 
 /// 头部字段偏移（块内相对）。与 `envelope.rs` 的文档化布局一致；
@@ -166,6 +174,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut action: Option<Action> = None;
     let mut file: Option<PathBuf> = None;
     let mut password: Option<PasswordSource> = None;
+    let mut recovery: Option<RecoverySource> = None;
     let mut sql_file: Option<PathBuf> = None;
     let mut reveal_keys = false;
 
@@ -195,6 +204,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 let v = value(i)?;
                 action = Some(match v.to_lowercase().as_str() {
                     "check" => Action::Check,
+                    "create" => Action::Create,
                     "ddl" => Action::Ddl,
                     "query" => Action::Query,
                     other => return Err(format!("未知 action: {}", other)),
@@ -203,6 +213,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "file" | "db" => file = Some(PathBuf::from(value(i)?)),
             "password" | "pass" => password = Some(PasswordSource::Arg(value(i)?)),
             "password-stdin" => password = Some(PasswordSource::Stdin),
+            "recovery" | "recovery-key" => recovery = Some(RecoverySource::Arg(value(i)?)),
+            "recovery-stdin" => recovery = Some(RecoverySource::Stdin),
             "sql" => sql_file = Some(PathBuf::from(value(i)?)),
             "reveal-keys" => reveal_keys = true,
             "help" | "h" => return Err(String::new()),
@@ -222,6 +234,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         action,
         file,
         password: password.unwrap_or(PasswordSource::Prompt),
+        recovery,
         sql_file,
         reveal_keys,
     })
@@ -231,6 +244,7 @@ fn run(args: &Args) -> Result<(), CliError> {
     match args.action {
         // check 不需要打开数据库连接，直接读文件即可。
         Action::Check => action_check(args),
+        Action::Create => action_create(args),
         Action::Ddl | Action::Query => {
             let password = read_password(&args.password)?;
             let conn = sqlite_envelope_vault::Vault::open(&args.file, &password)?;
@@ -254,25 +268,23 @@ fn read_password(source: &PasswordSource) -> Result<String, CliError> {
             );
             Ok(p.clone())
         }
-        PasswordSource::Stdin => {
-            let mut line = String::new();
-            io::stdin()
-                .lock()
-                .read_line(&mut line)
-                .map_err(|e| CliError::Io(format!("读取标准输入失败: {}", e)))?;
-            Ok(trim_newline(&line))
-        }
+        PasswordSource::Stdin => read_stdin_line(),
         PasswordSource::Prompt => {
             eprint!("口令: ");
             io::stderr().flush().ok();
-            let mut line = String::new();
-            io::stdin()
-                .lock()
-                .read_line(&mut line)
-                .map_err(|e| CliError::Io(format!("读取口令失败: {}", e)))?;
-            Ok(trim_newline(&line))
+            read_stdin_line()
         }
     }
+}
+
+/// 从标准输入读取一行并去掉行尾换行。
+fn read_stdin_line() -> Result<String, CliError> {
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| CliError::Io(format!("读取标准输入失败: {}", e)))?;
+    Ok(trim_newline(&line))
 }
 
 fn trim_newline(s: &str) -> String {
@@ -333,6 +345,14 @@ fn action_check(args: &Args) -> Result<(), CliError> {
         let end = start + block_size;
         if end > header.len() {
             println!("  块 {}: 越界（文件不足以容纳该块）", idx);
+            continue;
+        }
+
+        // 全零块是"从未写入过"，不是"写坏了"。A/B 双代设计下新建库必然有
+        // 一个全零块；若与校验失败混报为"字段损坏"，用户刚建完库就会看到
+        // 损坏字样。二者必须分开表述。
+        if header[start..end].iter().all(|&b| b == 0) {
+            println!("  块 {}: 未使用（全零，尚未写入过）", idx);
             continue;
         }
 
@@ -405,6 +425,58 @@ fn on_off(enabled: bool) -> &'static str {
     } else {
         "未启用"
     }
+}
+
+// ---------------------------------------------------------------------------
+// action=create
+// ---------------------------------------------------------------------------
+
+/// 创建全新的加密数据库。
+///
+/// 救灾码是这里最要紧的东西：主密码丢失时它是唯一的恢复途径，而它**只在
+/// 本次创建时可见一次**。因此未提供救灾码时，本工具生成一个并显著打印，
+/// 同时明确警告必须立即离线保存。
+fn action_create(args: &Args) -> Result<(), CliError> {
+    if args.file.exists() {
+        // Vault::create 本身也拒绝覆盖，这里提前给出更清楚的提示。
+        return Err(CliError::Io(format!(
+            "{} 已存在。本工具不会覆盖已有数据库，请先移除它。",
+            args.file.display()
+        )));
+    }
+
+    let password = read_password(&args.password)?;
+    if password.is_empty() {
+        return Err(CliError::Usage("口令不能为空".into()));
+    }
+
+    let (recovery, generated) = match &args.recovery {
+        Some(RecoverySource::Arg(k)) => (k.trim().to_string(), false),
+        Some(RecoverySource::Stdin) => (read_stdin_line()?.trim().to_string(), false),
+        None => (RecoveryKey::generate_bip39_24_words(), true),
+    };
+
+    // 外部提供的救灾码必须先自检。否则会在建库时就写进一个根本解不开的
+    // 恢复槽，而这个问题要到将来真正需要救灾时才暴露。
+    if !generated {
+        RecoveryKey::validate_bip39_24_words(&recovery).map_err(CliError::from)?;
+    }
+
+    let conn = sqlite_envelope_vault::Vault::create(&args.file, &password, &recovery)?;
+    drop(conn);
+    let _ = sqlite_envelope_vault::Vault::forget(&args.file);
+
+    println!("已创建加密数据库: {}", args.file.display());
+
+    if generated {
+        // 救灾码走 stdout 便于重定向保存，警告走 stderr 不污染数据流。
+        println!("\n救灾码（BIP-39 英文 24 词）:\n{}\n", recovery);
+        eprintln!("*** 以上救灾码仅在本次创建时显示，之后无法再次查看。***");
+        eprintln!("请立即抄写并离线保存。主密码丢失时，它是唯一的恢复途径。");
+        eprintln!("既丢主密码又无救灾码，数据库将永久无法打开。");
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
