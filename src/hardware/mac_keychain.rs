@@ -289,6 +289,17 @@ mod tests {
         let a = p.get_or_create_key(&id).unwrap();
         let b = p.get_or_create_key(&id).unwrap();
         assert_eq!(*a, *b);
+
+        // 清理。真 Keychain 后端**跨进程持久化**，不清理的话每次
+        // `cargo test --all-features` 都在登录钥匙串里留一条，
+        // 而且那条的属主是测试二进制，用户删起来并不直观。
+        //
+        // mock 后端下这行是 no-op（删的是那个一次性的 mock 实例），
+        // 所以两种配置都安全。
+        //
+        // 用 `.ok()` 而不是 `?`/`unwrap()`：清理失败不该让一条
+        // 已经验证过幂等性的测试变红。
+        p.delete_key(&id).ok();
     }
 
     #[test]

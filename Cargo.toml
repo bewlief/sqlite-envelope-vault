@@ -21,6 +21,10 @@ default = []
 # 启用 macOS 原生 Keychain Services / Security.framework 对接。
 # 未启用时 MacKeychainProvider 退化为进程内模拟存储，仅供测试。
 # 锁定 3.x：4.x 把 get_password/set_password 换成了 get_secret/set_secret。
+#
+# **注意**：光有这一行不够 —— 没有下面 `[target.'cfg(target_os = "macos")'.dependencies]`
+# 那张表里的 `apple-native`，`keyring` 在 macOS 上会把 `default` 指向 **mock**
+# 存储，这个特性就名不副实。详见那张表的注释。
 keychain = ["dep:keyring"]
 
 [dependencies]
@@ -59,6 +63,33 @@ zeroize = { version = "1.7", features = ["zeroize_derive"] }
 # 引入 serde_json 会把 serde 从 1.0.102 抬到 1.0.230（传递依赖，被新版本要求）。
 serde_json = "1.0.157"
 csv = "1.4.0"
+
+# `keyring` 的 `apple-native` 特性**只在 macOS 上**启用。
+#
+# # 为什么必须有一条 target 表
+#
+# 没有它时，`keyring` 在 macOS 上把 `default` 指向 **mock** 存储：
+# `keyring-3.6.3/src/lib.rs:279-280` 写着
+# `#[cfg(all(target_os = "macos", not(feature = "apple-native")))] pub use mock as default;`
+#
+# 于是 `keychain` 特性**名不副实** —— 它声称对接原生 Keychain，实际用的是
+# 进程内 mock。而 mock 把秘密存在**实例字段**里
+# （`keyring-3.6.3/src/mock.rs:50-51` 的 `inner: Mutex<RefCell<MockData>>`），
+# 本工具的 `native_get`/`native_set` 却**每次调用都新建** `keyring::Entry`：
+# set 写进的那个 mock 实例当场被丢弃，下一次 get 面对的是全新空 mock，
+# 返回 `Error::NoEntry`。结果 `get_or_create_key` 每次都生成新随机密钥，
+# `get_or_create_is_idempotent` 必然失败。
+#
+# # 代价（两条，都要知道）
+#
+# 1. `security-framework` v3 进入依赖树（仅 macOS + keychain 特性）。
+#    keyring 自己就是按 target 声明它的（macos 用 v3、ios 用 v2），
+#    所以这里也按 target 启用，避免在 Linux 上拉一个编不过来的 crate。
+# 2. **启用真 Keychain 后，`cargo test --all-features` 会向登录钥匙串写入
+#    真实条目，并可能弹出系统授权框。** 那是修改用户的外部系统，
+#    不是编译产物 —— 跑之前要明白会发生什么。
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["apple-native"] }
 
 [dev-dependencies]
 # 属性测试：喂随机/畸形输入验证「绝不 panic」与「畸形文件绝不被当成合法库打开」。

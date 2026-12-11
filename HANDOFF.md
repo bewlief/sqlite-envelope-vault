@@ -269,21 +269,45 @@ A/B 双代设计下新建库必然有一个全零块（实测块 1 为 2048 字�
 
 ## 三、已知缺口（按优先级）
 
-### 1. `--features keychain` 不可用
+### 1. ~~`--features keychain` 不可用~~ —— 依赖根因已修（2026-12-11），待一次实测确认
 
-`--features keychain` 下 1 条测试失败
-（`hardware::mac_keychain::tests::get_or_create_is_idempotent`）。
-根因：解析出的 `keyring` 无 `security-framework` 依赖，`apple-native` 未启用，
-特性静默退回到 keyring 内置存储而非 macOS Keychain。默认特性不受影响。
+**根因已查实到源码行。** `keyring` 的 `apple-native` 特性没启用，
+而 `keyring-3.6.3/src/lib.rs:279-280` 写着：
 
-**实测表现**：两次 `get_or_create_key` 返回不同的随机密钥 ——
-即 `native_set` 写进去的东西 `native_get` 读不回来。
+```rust
+#[cfg(all(target_os = "macos", not(feature = "apple-native")))]
+pub use mock as default;
+```
 
-修复需要引入 target-specific 依赖，且启用真 Keychain 后测试可能弹系统授权框。
+所以 `keychain` 特性**名不副实** —— 它声称对接原生 Keychain，实际用的是
+进程内 mock。而 mock 把秘密存在**实例字段**里
+（`keyring-3.6.3/src/mock.rs:50-51` 的 `inner: Mutex<RefCell<MockData>>`），
+本工具的 `native_get` / `native_set` 却**每次调用都新建** `keyring::Entry`：
+set 写进的那个 mock 实例当场被丢弃，下一次 get 面对的是全新空 mock，
+返回 `Error::NoEntry`。于是 `get_or_create_key` 每次都生成新随机密钥，
+`get_or_create_is_idempotent` 必然失败。
 
-> **2026-12-11 更新**：本缺口描述的**测试失败仍在**，但同一配置下的
-> **clippy 失败已修**（见上面「首要事项」）。两者曾被混为一谈 ——
-> 本条目只说测试，clippy 那 5 处是另一回事，且已查实是 cfg 假阳性而非 bug。
+**修法**：`Cargo.toml` 增加一张 target 表，只在 macOS 上给 `keyring` 启用
+`apple-native`。这与 keyring 自己的做法一致 —— 它也是按 target 声明
+`security-framework` 的（macos 用 v3、ios 用 v2），
+所以这样不会在 Linux 上拉一个编不过来的 crate。
+
+**已验证的部分**：
+
+- `cargo tree --all-features -e features` 显示 `keyring feature "apple-native"` 已启用
+- `security-framework v3.7.0` 已进依赖树
+- 两种配置的 clippy（`--all-targets`，含测试目标）都 exit 0
+- 默认 feature 全量测试 **137 passed / 0 failed**，无回归
+
+**未验证的部分 —— 需要授权**：`get_or_create_is_idempotent` 是否真的变绿。
+跑它需要**向登录钥匙串写入真实条目**，并可能弹出系统授权框。
+那是修改用户的外部系统，未获明确授权前不跑。
+
+已给该测试加了 `delete_key` 清理，所以真后端下不会在钥匙串里累积条目；
+mock 后端下那行是 no-op，两种配置都安全。
+
+> clippy 那 5 处是**另一回事**：已修，且已查实是 cfg 假阳性而非 bug。
+> 见上面「首要事项」。本文档此前把两者混为一谈。
 
 ### 2. 口令的 argv 泄漏未根治
 
