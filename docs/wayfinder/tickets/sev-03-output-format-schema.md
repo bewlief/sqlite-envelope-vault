@@ -165,3 +165,26 @@ parent: [sev-cli-redesign](../sev-cli-redesign.md)
 2. `-output` 与 `-db` 同路径
 3. `-output` 扩展名不是 `.csv` / `.json`（或无扩展名）→ `EXIT_USAGE`
 4. `-output` 路径不可写 / `@` 指向的文件读不到 → `EXIT_IO`
+
+## 实施期间的两条细化（2026-12-11，GREEN 阶段）
+
+### 1. 单列且值为 NULL 时，CSV 写出 `""` 而不是空行
+
+**这不是 bug，是 csv crate 的有意行为。** `csv-1.4.0/src/writer.rs:331-332`
+写明：除非 quote style 是 `Never`，**记录里唯一的空字段会被加引号**。
+csv-core 的 `QuoteStyle::Necessary` 文档给了理由：空记录与
+「一行一空字段」**无法区分**。
+
+消费方解析 `""` 得到的就是空串，语义正确。**多列时该字段是裸空字段**
+（手工冒烟实测：`1,alice,`）。
+
+所以本票「NULL → 空串」在单列情形下要读作
+**「空字段，必要时加引号」**。已由 `csv_single_null_column_is_quoted_empty`
+钉住，免得将来有人「修」成空行。
+
+### 2. Rust `f64` 的 Display 保证往返 —— 已实测，不再是未知
+
+本票原先把这条标为「**未实测**，留给实现时验证」。现在可以定下来：
+8/8 用例通过，含次正规数 `5e-324`、`f64::MAX`、`-0.0`、`0.1+0.2`、`0.1+0.2`。
+
+CSV 用 `to_string()` 满足「能往返」要求。JSON 侧走 `serde_json`（内部 ryu）。

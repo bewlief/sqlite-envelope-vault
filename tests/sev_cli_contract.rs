@@ -36,6 +36,14 @@ use sqlite_envelope_vault::{RecoveryKey, Vault};
 /// 满足 ≥12 字符门槛的口令。
 const PASSWORD: &str = "a-strong-enough-password";
 
+/// 披露测试专用口令：**高熵、不含任何英文词片段**。
+///
+/// 为什么不用共享的 `PASSWORD`（实测踩到的坑）：它的后 6 字符是 `ssword`，
+/// 而 "password" 这个词本身就含 `ssword` —— 于是「口令的后 6 字符是否出现」
+/// 这条断言会被警告文案里的 `-password-stdin` 撞倒，产生**假阳性**。
+/// 用短片段做泄漏检测，只有当片段足够独特时才有意义。
+const DISCLOSURE_PASSWORD: &str = "x7qL9mZ2wK5pR8nB4vC6tY3";
+
 // 退出码，与 `src/bin/sev.rs:43-49` 一致。
 const EXIT_USAGE: i32 = 1;
 const EXIT_IO: i32 = 3;
@@ -84,9 +92,14 @@ fn run_sev(args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
 
 /// 建一个空金库（无 schema、无数据）。
 fn create_vault(tag: &str) -> PathBuf {
+    create_vault_with(tag, PASSWORD)
+}
+
+/// 建一个空金库，用指定口令。
+fn create_vault_with(tag: &str, password: &str) -> PathBuf {
     let path = temp_path(tag, "db");
     let recovery = RecoveryKey::generate_bip39_24_words();
-    let conn = Vault::create(&path, PASSWORD, &recovery)
+    let conn = Vault::create(&path, password, &recovery)
         .unwrap_or_else(|e| panic!("建库失败 {path:?}: {e}"));
     drop(conn);
     let _ = Vault::forget(&path);
@@ -110,9 +123,11 @@ fn seed_vault(tag: &str, sql: &str) -> PathBuf {
 ///
 /// 现有实现（`src/bin/sev.rs:491`）打印 `  DEK: <hex>`。
 fn extract_dek_hex(stdout: &str) -> Option<String> {
-    stdout
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("DEK:").map(|v| v.trim().to_string()))
+    stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("DEK:")
+            .map(|v| v.trim().to_string())
+    })
 }
 
 fn hex_to_bytes(hex: &str) -> Vec<u8> {
@@ -142,8 +157,15 @@ fn missing_password_is_rejected() {
         code, EXIT_USAGE,
         "缺口令应报用法错（EXIT_USAGE=1），实际 {code}。stderr: {err}"
     );
+    // 断言「stderr 不以提示语开头」，**不是**「不含提示语」。
+    //
+    // 用 `contains("口令:")` 会假阳性：usage 文案里有「口令: 每个 action 都必须
+    // 提供」，那是合法文案，不是提示输入路径。实测被它撞倒过一次。
+    //
+    // 旧 Prompt 路径的签名是 `eprint!("口令: ")` —— 它是 stderr 的**第一个**输出，
+    // 前面没有「用法错误:」这类前缀。`starts_with` 精确捕捉这一点。
     assert!(
-        !err.contains("口令:"),
+        !err.starts_with("口令"),
         "不得走提示输入路径 —— 该路径无回显抑制，会把口令显示在屏幕上。stderr: {err}"
     );
 
@@ -393,13 +415,14 @@ fn create_rolls_back_file_when_ddl_fails() {
 /// sev-02 决定 5 禁止：完整口令、前缀、后缀、口令的哈希。只允许长度与来源。
 #[test]
 fn debug_output_never_contains_password() {
-    let path = create_vault("debug-pw");
+    // 用高熵口令，理由见 `DISCLOSURE_PASSWORD` 的定义处。
+    let path = create_vault_with("debug-pw", DISCLOSURE_PASSWORD);
 
     let (code, out, err) = run_sev(
         &[
             "--action=check",
             &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
+            &format!("--password={DISCLOSURE_PASSWORD}"),
             "--debug",
         ],
         None,
@@ -407,8 +430,8 @@ fn debug_output_never_contains_password() {
 
     assert_eq!(code, 0, "`--debug` 应被接受，实际 {code}。stderr: {err}");
 
-    let prefix: String = PASSWORD.chars().take(6).collect();
-    let suffix: String = PASSWORD
+    let prefix: String = DISCLOSURE_PASSWORD.chars().take(6).collect();
+    let suffix: String = DISCLOSURE_PASSWORD
         .chars()
         .rev()
         .take(6)
@@ -416,10 +439,10 @@ fn debug_output_never_contains_password() {
         .chars()
         .rev()
         .collect();
-    let digest = format!("{:x}", Sha256::digest(PASSWORD.as_bytes()));
+    let digest = format!("{:x}", Sha256::digest(DISCLOSURE_PASSWORD.as_bytes()));
 
     for (label, needle) in [
-        ("完整口令", PASSWORD),
+        ("完整口令", DISCLOSURE_PASSWORD),
         ("前 6 字符", &prefix),
         ("后 6 字符", &suffix),
         ("SHA-256 十六进制", &digest),
@@ -445,7 +468,7 @@ fn debug_output_contains_no_full_dek() {
     let path = create_vault("debug-dek");
 
     // 第一步：取到完整 DEK。
-    let (code, out, err) = run_sev(
+    let (code, _out, err) = run_sev(
         &[
             "--action=check",
             &format!("--file={}", path.display()),
@@ -456,7 +479,9 @@ fn debug_output_contains_no_full_dek() {
     );
     assert_eq!(code, 0, "`-reveal-keys` 应成功，实际 {code}。stderr: {err}");
 
-    let dek = extract_dek_hex(&out).expect("应能从 -reveal-keys 的 stdout 取到 DEK");
+    // DEK 走 **stderr**（sev-02 决定 1），所以从 stderr 取，不是 stdout。
+    // stdout 不得含它这件事由 `dek_goes_to_stderr_not_stdout` 单独守。
+    let dek = extract_dek_hex(&err).expect("应能从 -reveal-keys 的 stderr 取到 DEK");
     assert_eq!(dek.len(), 64, "DEK 应是 32 字节的 hex，实际: {dek}");
 
     // 第二步：--debug 不得含它。
@@ -486,7 +511,8 @@ fn debug_output_contains_no_full_dek() {
 fn debug_output_contains_dek_fingerprint() {
     let path = create_vault("debug-fp");
 
-    let (_code, out, _err) = run_sev(
+    // DEK 走 stderr（sev-02 决定 1），指纹也走 stderr。
+    let (_code, _out, err0) = run_sev(
         &[
             "--action=check",
             &format!("--file={}", path.display()),
@@ -495,7 +521,7 @@ fn debug_output_contains_dek_fingerprint() {
         ],
         None,
     );
-    let dek = extract_dek_hex(&out).expect("应能取到 DEK");
+    let dek = extract_dek_hex(&err0).expect("应能从 -reveal-keys 的 stderr 取到 DEK");
     let fingerprint = format!("{:x}", Sha256::digest(hex_to_bytes(&dek)))[..16].to_string();
 
     let (code, out2, err2) = run_sev(
@@ -600,10 +626,7 @@ fn recovery_code_printed_once_with_notice() {
 /// 「不处理字符串字面量与注释中的分号」。`INSERT INTO t VALUES('a;b')` 会被切成两条。
 #[test]
 fn query_handles_semicolon_inside_string_literal() {
-    let path = seed_vault(
-        "semi",
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);",
-    );
+    let path = seed_vault("semi", "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);");
 
     let (code, _out, err) = run_sev(
         &[

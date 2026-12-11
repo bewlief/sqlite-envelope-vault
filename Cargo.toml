@@ -45,6 +45,21 @@ sha2 = "0.10"
 rand = "0.8"
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
 
+# `sev` 的 `-output` 序列化（sev-03 决定）。
+#
+# 必要性：`-output` 是 CLI 重构的核心交付物，不是可选特性，所以这两个是
+# **正式依赖而非 optional feature** —— 与 dev-dependencies 里的 proptest 不同，
+# 它们进发布产物的依赖树。这是该决定明确记录过的代价。
+#
+# 替代方案是手写序列化，已否决：JSON 字符串转义（控制字符、引号、反斜杠、
+# 非 ASCII）与 CSV 的 RFC 4180 转义都是**出错即静默数据损坏**的地方，
+# 手写等于把这类 bug 请进来。
+#
+# 安全影响：两者均为 Rust 生态事实标准、维护活跃、无 unsafe 关键路径。
+# 引入 serde_json 会把 serde 从 1.0.102 抬到 1.0.230（传递依赖，被新版本要求）。
+serde_json = "1.0.157"
+csv = "1.4.0"
+
 [dev-dependencies]
 # 属性测试：喂随机/畸形输入验证「绝不 panic」与「畸形文件绝不被当成合法库打开」。
 # 仅 dev-dependency —— 不进运行时、不进发布产物的依赖树。

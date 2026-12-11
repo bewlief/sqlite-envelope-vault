@@ -1,43 +1,71 @@
-//! `sev` —— 信封加密 SQLite 数据库的命令行查看工具。
+//! `sev` —— 信封加密 SQLite 数据库的命令行工具。
 //!
 //! # 用法
 //!
 //! ```text
-//! sev --action=check  --file=aa.db [--reveal-keys]
-//! sev --action=ddl    --file=aa.db
-//! sev --action=query  --file=aa.db --sql=a.sql
+//! sev -action=check  -db=aa.db [-password=<值>] [-reveal-keys] [--debug]
+//! sev -action=create -db=aa.db -password=<值> [-sql=@schema.sql] [-recovery=<码>]
+//! sev -action=query  -db=aa.db -password=<值> -sql=<语句或@文件> [-output=r.csv]
 //! ```
 //!
-//! 口令来源按优先级：
+//! 单横线与双横线都收（`-action` 与 `--action` 等价）。
 //!
-//! 1. `--password=<值>` —— **会对系统上所有进程可见**（`ps auxww`、
+//! # 口令来源
+//!
+//! **每个 action 都必须提供口令**，二选一，**同时给出两者会报错**：
+//!
+//! 1. `-password=<值>` —— **会对系统上所有进程可见**（`ps auxww`、
 //!    `/proc/<pid>/cmdline`），并可能进入 shell 历史。仅用于本地调试。
-//! 2. `--password-stdin` —— 从标准输入读一行，不出现在 argv 中。
-//!    脚本化场景的推荐方式：`printf '%s' "$PW" | sev --action=ddl ...`
-//! 3. 两者都没给时，在终端提示输入。
+//! 2. `-password-stdin` —— 从标准输入读一行，不出现在 argv 中。
+//!    脚本化场景的推荐方式：`printf '%s' "$PW" | sev -action=query ...`
+//!
+//! 曾经还有第三种「都不给则在终端提示输入」。**它被删掉了**：那条路径
+//! （旧 `sev.rs:279-283`）是 `eprint!("口令: ")` 之后直接读一行，
+//! **没有回显抑制** —— stdin 是 TTY 时每个字符都会显示在屏幕上。
+//! 一条把口令显示在屏幕上的路径与本项目整体的披露纪律矛盾。
+//! 根治方案是 `rpassword` 做 no-echo TTY 读取，见
+//! [sev-cli-redesign 地图](../../docs/wayfinder/sev-cli-redesign.md) 的 Out of scope。
+//!
+//! # 敏感信息的去向
+//!
+//! 完整 DEK **只**走 `-reveal-keys`，且走 **stderr**（走 stdout 会被
+//! `-output`/`> file` 混进数据文件）。`--debug` 只给 DEK 的**指纹**
+//! （SHA-256 前 8 字节）。口令的任何形式都不输出，只允许长度与来源。
+//! 救灾码只走 stdout 且只出现一次。详见
+//! [sev-02](../../docs/wayfinder/tickets/sev-02-disclosure-boundary.md)。
 //!
 //! # 退出码
 //!
 //! | 码 | 含义 |
 //! |---|---|
-//! | 0 | 成功 |
-//! | 1 | 用法错误 |
+//! | 0 | 成功（含 `-help`） |
+//! | 1 | 用法错误（缺参、未知 action/选项、`-output` 不被本 action 支持、扩展名不认识、`-output` 与 `-db` 同路径） |
 //! | 2 | 认证失败（口令错误或数据损坏） |
-//! | 3 | 文件不存在或不可读 |
-//! | 4 | SQL 执行失败 |
+//! | 3 | 文件问题（不存在、不可读、不可写、`-sql=@` 指向的文件读不到、数据区被摧毁） |
+//! | 4 | SQL 执行失败（含结果集里有非法 UTF-8 的 BLOB） |
+
+// 显式 `#[path]`：`src/bin/` 是 Cargo 自动发现 bin target 的目录，
+// 把 `output.rs` 放那里会多出一个名为 `output` 的二进制。
+// 放在 `src/bin/sev/` 子目录里则不会被自动发现（Cargo 只看该目录下的 .rs 文件，
+// 不看子目录），但 rustc 的模块解析不会去那里找，所以要显式指路。
+#[path = "sev/output.rs"]
+mod output;
 
 use std::fmt;
-use std::fs;
-use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufWriter, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
 // 这些常量定义在 envelope 模块中，crate 根只 re-export 了其中一部分。
 use sqlite_envelope_vault::envelope::{
     Header, BLOCK_COUNT, BLOCK_SIZE, MAGIC, OFF_MAGIC, OFF_VERSION, PHYSICAL_PAGE_SIZE, VERSION,
 };
 use sqlite_envelope_vault::{Envelope, RecoveryKey, HEADER_SIZE};
+
+use output::Format;
 
 /// 用法错误。
 const EXIT_USAGE: u8 = 1;
@@ -104,28 +132,47 @@ struct Args {
     file: PathBuf,
     password: PasswordSource,
     recovery: Option<RecoverySource>,
-    sql_file: Option<PathBuf>,
+    sql: Option<SqlSource>,
+    /// `-output=<路径>`。**只有 `query` 支持**（sev-01 决定 1）；
+    /// `check` 与 `create` 给了就报错，不是静默忽略。
+    output: Option<PathBuf>,
     reveal_keys: bool,
+    debug: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Check,
     Create,
-    Ddl,
     Query,
 }
 
+/// 口令来源。**两者互斥**（同时给出报错），且每个 action 都必须提供其一。
+///
+/// 曾经还有第三个变体 `Prompt`（都不给时在终端提示输入）。**它被删掉了**：
+/// 那条路径是 `eprint!("口令: ")` 之后直接读一行，没有回显抑制，
+/// TTY 下口令会显示在屏幕上。详见文件头文档。
 enum PasswordSource {
     /// 命令行显式给出，会在 stderr 告警。
     Arg(String),
     /// 从标准输入读取一行。
     Stdin,
-    /// 交互提示后从标准输入读取。
-    Prompt,
+}
+
+/// `-sql` 的两种形态，由 `@` 前缀区分（sev-01 决定 5）。
+///
+/// `@` **仅在值的首字符**生效 —— 否则任何非首位置含 `@` 的合法语句
+/// （如 `SELECT 'user@host'`）都无法表达。
+enum SqlSource {
+    /// `-sql=@path` —— 从文件读。相对路径基准是 **cwd**，不是 `-db` 所在目录
+    /// （后者会让同一个 `@schema.sql` 在不同库上读到不同文件）。
+    File(PathBuf),
+    /// `-sql=<语句>` —— 值本身就是 SQL。
+    Statement(String),
 }
 
 /// 救灾码来源。不给出时由本工具生成一个 BIP-39 24 词救灾码。
+/// `Arg` 与 `Stdin` **互斥**（sev-01 Amendment 决定 9）。
 enum RecoverySource {
     Arg(String),
     Stdin,
@@ -142,6 +189,22 @@ enum RecoverySource {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+
+    // `-help` / `-h` 退出 **0**，不是 1。
+    //
+    // 旧实现是 `return Err(String::new())`，靠 main 把空错误当 usage 打印，
+    // 于是「看帮助」走的是错误路径、退出 `EXIT_USAGE=1` —— 脚本会把它当失败处理。
+    // GNU 惯例是 0（sev-01 Amendment 决定 9）。
+    //
+    // 在 parse_args **之前**扫，所以 `-help` 可以出现在任何位置，
+    // 也不要求其他参数齐全。`-action=help` 不会被误判（trim 后是 `action=help`）。
+    if argv
+        .iter()
+        .any(|a| matches!(a.trim_start_matches('-'), "help" | "h"))
+    {
+        println!("{}", usage_text());
+        return ExitCode::SUCCESS;
+    }
 
     let args = match parse_args(&argv) {
         Ok(a) => a,
@@ -164,17 +227,29 @@ fn main() -> ExitCode {
 }
 
 fn usage_text() -> &'static str {
+    // 注意：本文案**不得出现已删除 action 的名字**，否则等于继续教用户用它。
+    // `tests/sev_cli_contract.rs` 的 `deleted_actions_are_rejected` 盯着这一点。
     "用法:\n  \
-     sev --action=create --file=<db> [--recovery=<码>] [--password=<值>]\n  \
-     sev --action=check  --file=<db> [--reveal-keys]\n  \
-     sev --action=ddl    --file=<db>\n  \
-     sev --action=query  --file=<db> --sql=<file.sql>\n\n\
-     create: 不给 --recovery 时自动生成 BIP-39 24 词救灾码并打印到 stdout，\n\
-             **仅显示一次**，请立即离线保存。口令须 ≥ 12 字符。\n\
-             文件已存在时拒绝覆盖。\n\n\
-     口令: --password=<值>（argv 可见，仅调试用）\n      \
-           --password-stdin（从 stdin 读，推荐脚本使用）\n      \
-           都不给则交互提示"
+     sev -action=check  -db=<db> -password=<值> [-reveal-keys] [--debug]\n  \
+     sev -action=create -db=<db> -password=<值> [-sql=@schema.sql] [-recovery=<码>]\n  \
+     sev -action=query  -db=<db> -password=<值> -sql=<语句|@文件> [-output=<结果.csv|.json>]\n\n\
+     单横线与双横线等价（-action 与 --action 均可）。\n\n\
+     口令: 每个 action 都必须提供。-password=<值>（argv 可见，仅本地调试用）\n      \
+           或 -password-stdin（从 stdin 读一行，推荐脚本使用）。\n      \
+           **两者同时给出会报错** —— 静默选一个会让脚本以为走的是安全路径。\n\n\
+     -sql: 值以 @ 开头表示从文件读（-sql=@schema.sql），否则值本身就是 SQL 语句。\n      \
+           @ 只在首字符生效。文件读不到时报文件错误，**不会**当成 SQL 语法错。\n      \
+           支持分号分隔的多条语句；字符串字面量与注释里的分号不会切断语句。\n\n\
+     -output: **只有 query 支持**。格式由扩展名决定，只认 .csv 与 .json（大小写不敏感）。\n      \
+             check 与 create 给了就报错，不会静默忽略。已存在的文件会被覆盖。\n      \
+             -output 与 -db 同路径会报错 —— 否则查询结果会覆盖加密库。\n\n\
+     create: 不给 -recovery 时自动生成 BIP-39 24 词救灾码并打印到 stdout，\n      \
+             **仅显示一次**，请立即离线保存。口令须 ≥ 12 字符。\n      \
+             文件已存在时拒绝覆盖。给了 -sql 时执行建库语句，\n      \
+             **任一条失败会删掉刚创建的文件**，不留一个没有 schema 的库。\n\n\
+     敏感信息: 完整 DEK 只走 -reveal-keys，且走 stderr；--debug 只给 DEK 指纹。\n      \
+               口令的任何形式都不输出（只允许长度与来源）。救灾码只走 stdout。\n\n\
+     退出码: 0 成功（含 -help） / 1 用法错误 / 2 认证失败 / 3 文件问题 / 4 SQL 失败"
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -182,8 +257,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut file: Option<PathBuf> = None;
     let mut password: Option<PasswordSource> = None;
     let mut recovery: Option<RecoverySource> = None;
-    let mut sql_file: Option<PathBuf> = None;
+    let mut sql: Option<SqlSource> = None;
+    let mut output: Option<PathBuf> = None;
     let mut reveal_keys = false;
+    let mut debug = false;
+
+    // 互斥检测。同一类来源出现两次就报错，**不静默选一个**：
+    // 静默选一个会让写脚本的人以为走的是 stdin 安全路径，实际值走了 argv。
+    let mut password_seen = false;
+    let mut recovery_seen = false;
 
     let mut i = 0;
     while i < argv.len() {
@@ -212,39 +294,129 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 action = Some(match v.to_lowercase().as_str() {
                     "check" => Action::Check,
                     "create" => Action::Create,
-                    "ddl" => Action::Ddl,
                     "query" => Action::Query,
-                    other => return Err(format!("未知 action: {}", other)),
+                    // 精确匹配、大小写不敏感（sev-01 决定 7）。
+                    // 消息必须列出合法值，否则用户只能靠猜；
+                    // 也绝不静默走某个默认分支。
+                    other => {
+                        return Err(format!(
+                            "未知 action: {}（合法值: check / create / query）",
+                            other
+                        ))
+                    }
                 });
             }
             "file" | "db" => file = Some(PathBuf::from(value(i)?)),
-            "password" | "pass" => password = Some(PasswordSource::Arg(value(i)?)),
-            "password-stdin" => password = Some(PasswordSource::Stdin),
-            "recovery" | "recovery-key" => recovery = Some(RecoverySource::Arg(value(i)?)),
-            "recovery-stdin" => recovery = Some(RecoverySource::Stdin),
-            "sql" => sql_file = Some(PathBuf::from(value(i)?)),
+            "password" | "pass" => {
+                if password_seen {
+                    return Err(PASSWORD_CONFLICT.to_string());
+                }
+                password_seen = true;
+                password = Some(PasswordSource::Arg(value(i)?));
+            }
+            "password-stdin" => {
+                if password_seen {
+                    return Err(PASSWORD_CONFLICT.to_string());
+                }
+                password_seen = true;
+                password = Some(PasswordSource::Stdin);
+            }
+            "recovery" | "recovery-key" => {
+                if recovery_seen {
+                    return Err(RECOVERY_CONFLICT.to_string());
+                }
+                recovery_seen = true;
+                recovery = Some(RecoverySource::Arg(value(i)?));
+            }
+            "recovery-stdin" => {
+                if recovery_seen {
+                    return Err(RECOVERY_CONFLICT.to_string());
+                }
+                recovery_seen = true;
+                recovery = Some(RecoverySource::Stdin);
+            }
+            "sql" => {
+                let v = value(i)?;
+                // `@` **仅在首字符**生效（sev-01 决定 5）。
+                // 否则任何非首位置含 @ 的合法语句（如 SELECT 'user@host'）都无法表达。
+                sql = Some(match v.strip_prefix('@') {
+                    Some(path) => {
+                        if path.is_empty() {
+                            return Err("-sql=@ 后面缺少文件路径".to_string());
+                        }
+                        SqlSource::File(PathBuf::from(path))
+                    }
+                    None => SqlSource::Statement(v),
+                });
+            }
+            "output" => output = Some(PathBuf::from(value(i)?)),
             "reveal-keys" => reveal_keys = true,
-            "help" | "h" => return Err(String::new()),
+            "debug" => debug = true,
             other => return Err(format!("未知选项: -{}", other)),
         }
         i += 1;
     }
 
-    let action = action.ok_or_else(|| "缺少 --action".to_string())?;
-    let file = file.ok_or_else(|| "缺少 --file".to_string())?;
+    let action = action.ok_or_else(|| "缺少 -action".to_string())?;
+    let file = file.ok_or_else(|| "缺少 -db".to_string())?;
 
-    if action == Action::Query && sql_file.is_none() {
-        return Err("--action=query 需要 --sql=<文件>".to_string());
+    // 口令：每个 action 都必须提供（sev-01 决定）。
+    //
+    // 这里**不再有「都不给则提示输入」的兜底**。那条路径无回显抑制，
+    // TTY 下会把口令显示在屏幕上，与披露纪律矛盾（Amendment 决定 8）。
+    let password =
+        password.ok_or_else(|| "缺少口令，请给 -password=<值> 或 -password-stdin".to_string())?;
+
+    if action == Action::Query && sql.is_none() {
+        return Err("-action=query 需要 -sql=<语句|@文件>".to_string());
+    }
+
+    // `-output` 只有 query 支持（sev-01 决定 1）。
+    // 给了就报错，**不是静默忽略** —— 静默忽略会让脚本以为结果写盘成功了。
+    if let Some(out_path) = &output {
+        if action != Action::Query {
+            return Err(format!(
+                "-output 只有 -action=query 支持，{} 不接受它",
+                action_name(action)
+            ));
+        }
+        // 同路径会覆盖加密库 —— 破坏性，必须拒绝。
+        if out_path == &file {
+            return Err("-output 与 -db 不能是同一个文件 —— 否则查询结果会覆盖加密库".to_string());
+        }
+        // 扩展名必须认识。**不静默 fallback**：那会让脚本照着错的格式解析。
+        if Format::from_path(out_path).is_none() {
+            return Err(format!(
+                "-output 的扩展名不认识: {}（只支持 .csv 与 .json）",
+                out_path.display()
+            ));
+        }
     }
 
     Ok(Args {
         action,
         file,
-        password: password.unwrap_or(PasswordSource::Prompt),
+        password,
         recovery,
-        sql_file,
+        sql,
+        output,
         reveal_keys,
+        debug,
     })
+}
+
+const PASSWORD_CONFLICT: &str =
+    "口令来源冲突：-password= 与 -password-stdin 不能同时给出，请只选一个";
+
+const RECOVERY_CONFLICT: &str =
+    "救灾码来源冲突：-recovery= 与 -recovery-stdin 不能同时给出，请只选一个";
+
+fn action_name(action: Action) -> &'static str {
+    match action {
+        Action::Check => "check",
+        Action::Create => "create",
+        Action::Query => "query",
+    }
 }
 
 fn run(args: &Args) -> Result<(), CliError> {
@@ -252,13 +424,10 @@ fn run(args: &Args) -> Result<(), CliError> {
         // check 不需要打开数据库连接，直接读文件即可。
         Action::Check => action_check(args),
         Action::Create => action_create(args),
-        Action::Ddl | Action::Query => {
+        Action::Query => {
             let password = read_password(&args.password)?;
             let conn = sqlite_envelope_vault::Vault::open(&args.file, &password)?;
-            let result = match args.action {
-                Action::Ddl => action_ddl(&conn),
-                _ => action_query(&conn, args.sql_file.as_deref().expect("已校验")),
-            };
+            let result = action_query(&conn, args);
             // 及时清掉进程内的 DEK，不等到进程退出。
             let _ = sqlite_envelope_vault::Vault::forget(&args.file);
             result
@@ -270,17 +439,12 @@ fn read_password(source: &PasswordSource) -> Result<String, CliError> {
     match source {
         PasswordSource::Arg(p) => {
             eprintln!(
-                "警告: 通过 --password 传入的口令对系统上所有进程可见，\n\
-                 \x20     建议改用 --password-stdin 或交互输入。"
+                "警告: 通过 -password 传入的口令对系统上所有进程可见，\n\
+                 \x20     建议改用 -password-stdin。"
             );
             Ok(p.clone())
         }
         PasswordSource::Stdin => read_stdin_line(),
-        PasswordSource::Prompt => {
-            eprint!("口令: ");
-            io::stderr().flush().ok();
-            read_stdin_line()
-        }
     }
 }
 
@@ -481,14 +645,37 @@ fn action_check(args: &Args) -> Result<(), CliError> {
     match Envelope::unlock_with_password(&header, &password) {
         Ok(dek) => {
             println!("  结论:   通过 —— 该口令确实能解出本库的 DEK");
+
+            // 完整 DEK **只**走 `-reveal-keys`，且走 **stderr**。
+            //
+            // 走 stderr 而不是 stdout 的理由：stdout 是数据流，会被
+            // `sev ... > result.csv` 重定向。密钥材料混进数据文件是最难发现的
+            // 泄漏 —— 用户以为存的是查询结果。
+            // `tests/sev_cli_contract.rs` 的 `dek_goes_to_stderr_not_stdout` 盯着这条。
             if args.reveal_keys {
                 eprintln!(
-                    "\n警告: --reveal-keys 正在输出密钥材料。它会进入终端回滚缓冲、\n\
-                     \x20     可能的 CI 日志与 shell 历史。请勿在生产环境使用。"
+                    "\n警告: -reveal-keys 正在输出密钥材料。它会进入终端回滚缓冲、\n\
+                     \x20     可能的 CI 日志与 shell 历史。**若把 stderr 重定向到文件，\n\
+                     \x20     密钥材料将明文落盘。** 请勿在生产环境使用。"
                 );
-                println!("\n[密钥材料]");
+                eprintln!("\n[密钥材料]");
                 // Zeroizing 实现 Deref<Target=[u8;32]>，需解一层才能拿到字节切片。
-                println!("  DEK: {}", hex(&*dek));
+                eprintln!("  DEK: {}", hex(&*dek));
+            }
+
+            // `--debug` 只给 DEK **指纹**，不给完整值（sev-02 决定 2）。
+            //
+            // 理由：诊断「改密后 DEK 有没有变」「两次派生是否一致」只需要指纹；
+            // 而完整 DEK 一旦进了 `--debug` 这个**人会随手开的 flag**，
+            // `sev --debug ... > debug.log` 就变成密钥落盘通道，
+            // `-reveal-keys` 这个显式命名的危险 flag 反而失去意义。
+            //
+            // 指纹不是秘密，所以这里不警告。
+            if args.debug {
+                eprintln!(
+                    "\n[debug] DEK 指纹（SHA-256 前 8 字节）: {}",
+                    dek_fingerprint(&*dek)
+                );
             }
 
             // 头部与口令都没问题，但数据区已经没了。
@@ -553,17 +740,61 @@ fn action_create(args: &Args) -> Result<(), CliError> {
         RecoveryKey::validate_bip39_24_words(&recovery).map_err(CliError::from)?;
     }
 
+    // SQL 在**建库之前**就读出来。否则会出现「库建好了、SQL 文件却读不到」
+    // 的半残状态；那种状态还得回滚，不如根本不进入。
+    let ddl = read_sql_source(&args.sql)?;
+
     let conn = sqlite_envelope_vault::Vault::create(&args.file, &password, &recovery)?;
+
+    if let Some(sql) = &ddl {
+        if let Err(e) = execute_sql(&conn, sql) {
+            // 回滚：删掉刚创建的文件。
+            //
+            // 留一个没有 schema 的加密库会让用户误以为建库成功了，比直接报错更糟。
+            //
+            // 这条回滚之所以安全，前提是上面第一个 if 已经拒绝覆盖已存在文件
+            // （且 `tests/sev_cli.rs` 的 `create_refuses_to_overwrite` 盯着），
+            // 所以这里删掉的必然是本进程刚建的那个，碰不到用户数据。
+            //
+            // 必须先 drop(conn) 再删文件：连接还持有句柄时删除在部分平台上会失败。
+            drop(conn);
+            let _ = sqlite_envelope_vault::Vault::forget(&args.file);
+            let _ = fs::remove_file(&args.file);
+            return Err(e);
+        }
+    }
+
     drop(conn);
     let _ = sqlite_envelope_vault::Vault::forget(&args.file);
 
     println!("已创建加密数据库: {}", args.file.display());
 
+    if args.debug {
+        let len = fs::metadata(&args.file).map(|m| m.len()).unwrap_or(0);
+        // 口令只报**长度与来源**，绝不报值或任何片段（sev-02 决定 5）。
+        eprintln!(
+            "[debug] 文件: {}（{} 字节）\n\
+             [debug] 口令来源: {}，长度 {}\n\
+             [debug] 救灾码来源: {}",
+            args.file.display(),
+            len,
+            password_source_name(&args.password),
+            password.chars().count(),
+            if generated {
+                "本工具生成"
+            } else {
+                "调用方提供"
+            },
+        );
+    }
+
     if generated {
         // 救灾码走 stdout 便于重定向保存，警告走 stderr 不污染数据流。
+        // 救灾码**不进** `-output`，`--debug` 也不打印它（sev-02 决定 4）：
+        // 它是一次性秘密，写进文件就把它变成长期落盘的明文凭据。
         println!("\n救灾码（BIP-39 英文 24 词）:\n{}\n", recovery);
         eprintln!("*** 以上救灾码仅在本次创建时显示，之后无法再次查看。***");
-        eprintln!("请立即抄写并离线保存。主密码丢失时，它是唯一的恢复途径。");
+        eprintln!("请立即抄写并离线保存（本程序不会再次显示）。主密码丢失时，它是唯一的恢复途径。");
         eprintln!("既丢主密码又无救灾码，数据库将永久无法打开。");
     }
 
@@ -571,81 +802,287 @@ fn action_create(args: &Args) -> Result<(), CliError> {
 }
 
 // ---------------------------------------------------------------------------
-// action=ddl
-// ---------------------------------------------------------------------------
-
-/// 导出 `sqlite_master` 中的建表语句。
-///
-/// 注意 `sql` 列存的是用户执行 CREATE 时的**原始文本**，不是规范化重建，
-/// 因此包含原始注释与格式；索引与内部对象的 `sql` 可能为 NULL。
-fn action_ddl(conn: &Connection) -> Result<(), CliError> {
-    let mut stmt = conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY rowid")?;
-
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-
-    let mut count = 0;
-    for row in rows {
-        let (obj_type, name, sql) = row?;
-        match sql {
-            Some(sql) => {
-                println!("{};", sql.trim_end());
-                count += 1;
-            }
-            None => {
-                // 索引与内部对象没有独立 SQL 文本。
-                println!("-- {} {}（无独立 SQL 文本）", obj_type, name);
-            }
-        }
-    }
-
-    if count == 0 {
-        eprintln!("（该库中没有任何带 SQL 文本的对象）");
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // action=query
 // ---------------------------------------------------------------------------
+//
+// 这里曾经有一个 `action_ddl`，从 `sqlite_master` 导出建表语句。
+// 它被删掉了（sev-01 决定：action 集合是 check / create / query）。
+// 它的意图没有丢失 —— 看表结构现在就是
+// `sev -action=query -sql="SELECT sql FROM sqlite_master"`，
+// 而且比原实现更可用：原实现只能打印，现在能配合 `-output` 存盘。
 
-/// 执行 SQL 文件中的语句。
+/// 执行 SQL 并把返回的行输出。
 ///
-/// 逐条执行并在失败时报告是第几条，便于定位。
-fn action_query(conn: &Connection, sql_file: &Path) -> Result<(), CliError> {
-    let text = fs::read_to_string(sql_file)
-        .map_err(|e| CliError::Io(format!("无法读取 {}: {}", sql_file.display(), e)))?;
+/// 与旧实现的根本差别：旧版用 `execute_batch` **把结果全丢掉**，只打印
+/// 「已执行 N 条语句」，所以 `query` 根本不能返回行。
+///
+/// 没有 `-output` 时结果走 **stdout，格式按 CSV** —— 只有一条代码路径，
+/// 且 CSV 对人和脚本都可用。
+fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
+    let sql = read_sql_source(&args.sql)?
+        .ok_or_else(|| CliError::Usage("-action=query 需要 -sql=<语句|@文件>".into()))?;
 
-    if text.trim().is_empty() {
-        eprintln!("（SQL 文件为空，未执行任何语句）");
+    let statements = split_statements(&sql);
+    if statements.is_empty() {
+        eprintln!("（SQL 为空，未执行任何语句）");
         return Ok(());
     }
 
-    // 按分号切分。这是简化实现：不处理字符串字面量与注释中的分号。
-    let statements: Vec<&str> = text
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    // 输出目标：`-output` 给了就写文件，否则写 stdout。
+    // `File::create` 会截断，即「已存在的文件直接覆盖」（sev-03 决定）。
+    let format = match &args.output {
+        Some(p) => Format::from_path(p).ok_or_else(|| {
+            CliError::Usage(format!(
+                "不认识扩展名: {}（只支持 .csv 与 .json）",
+                p.display()
+            ))
+        })?,
+        None => Format::Csv,
+    };
 
-    for (i, sql) in statements.iter().enumerate() {
-        conn.execute_batch(sql).map_err(|e| {
+    let mut file: Option<BufWriter<File>> = match &args.output {
+        Some(p) => Some(BufWriter::new(File::create(p).map_err(|e| {
+            CliError::Io(format!("无法写入 {}: {}", p.display(), e))
+        })?)),
+        None => None,
+    };
+
+    let mut total_rows = 0u64;
+
+    for (i, stmt_sql) in statements.iter().enumerate() {
+        let mut stmt = conn.prepare(stmt_sql).map_err(|e| {
             CliError::Sql(format!(
                 "第 {} 条语句失败: {}\n  SQL: {}",
                 i + 1,
                 e,
-                preview(sql)
+                preview(stmt_sql)
+            ))
+        })?;
+
+        if stmt.column_count() == 0 {
+            // 没有返回列的语句（建表 / 插入）：报告 SQLite 自己的返回值。
+            // 静默什么都不说会让用户分不清「零行受影响」和「根本没执行」。
+            let changes = stmt.execute(()).map_err(|e| {
+                CliError::Sql(format!(
+                    "第 {} 条语句执行失败: {}\n  SQL: {}",
+                    i + 1,
+                    e,
+                    preview(stmt_sql)
+                ))
+            })?;
+            eprintln!("第 {} 条语句：受影响 {} 行", i + 1, changes);
+            continue;
+        }
+
+        // column_names 借用 stmt，必须先收集完再交给 emit_rows（它要 &mut）。
+        let columns: Vec<String> = stmt.column_names().map(String::from).collect();
+
+        let written = match &mut file {
+            Some(w) => output::emit_rows(format, &mut stmt, &columns, w).map_err(|e| {
+                // sev-03 要求：写失败时必须说明文件可能不完整，
+                // 否则用户会把截断的半成品当完整结果用。
+                CliError::Io(format!("{e}\n**{} 可能不完整**", output_path(args)))
+            })?,
+            None => {
+                let stdout = io::stdout();
+                let mut lock = stdout.lock();
+                output::emit_rows(format, &mut stmt, &columns, &mut lock)?
+            }
+        };
+        total_rows += written;
+    }
+
+    if let Some(w) = file.as_mut() {
+        w.flush().map_err(|e| {
+            CliError::Io(format!(
+                "写入 {} 失败（**文件可能不完整**）: {e}",
+                output_path(args)
             ))
         })?;
     }
 
-    println!("已执行 {} 条语句。", statements.len());
+    if args.debug {
+        eprintln!(
+            "[debug] 语句 {} 条，输出 {} 行，格式 {}",
+            statements.len(),
+            total_rows,
+            match format {
+                Format::Csv => "csv",
+                Format::Json => "json",
+            }
+        );
+    }
+
     Ok(())
+}
+
+fn output_path(args: &Args) -> String {
+    args.output
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// SQL 文本处理
+// ---------------------------------------------------------------------------
+
+/// 把 `-sql` 的两种形态解析成 SQL 文本。
+///
+/// `@` 指向的文件读不到时报 `EXIT_IO`，**不当成语句执行** ——
+/// 否则用户看到的是一条莫名其妙的 SQL 语法错，真实原因（路径写错了）被掩盖。
+fn read_sql_source(sql: &Option<SqlSource>) -> Result<Option<String>, CliError> {
+    match sql {
+        None => Ok(None),
+        Some(SqlSource::File(p)) => fs::read_to_string(p)
+            .map(Some)
+            .map_err(|e| CliError::Io(format!("无法读取 {}: {}", p.display(), e))),
+        Some(SqlSource::Statement(s)) => Ok(Some(s.clone())),
+    }
+}
+
+/// 执行 SQL 文本（可能含多条语句），不关心返回行。用于 `create` 的建库语句。
+fn execute_sql(conn: &Connection, sql: &str) -> Result<(), CliError> {
+    let statements = split_statements(sql);
+    if statements.is_empty() {
+        eprintln!("（SQL 为空，未执行任何语句）");
+        return Ok(());
+    }
+    for (i, stmt_sql) in statements.iter().enumerate() {
+        let mut stmt = conn.prepare(stmt_sql).map_err(|e| {
+            CliError::Sql(format!(
+                "第 {} 条语句失败: {}\n  SQL: {}",
+                i + 1,
+                e,
+                preview(stmt_sql)
+            ))
+        })?;
+        stmt.execute(()).map_err(|e| {
+            CliError::Sql(format!(
+                "第 {} 条语句执行失败: {}\n  SQL: {}",
+                i + 1,
+                e,
+                preview(stmt_sql)
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// 按分号切分 SQL，**尊重字符串字面量、引号标识符与注释**。
+///
+/// 修掉的是旧实现的手工 `split(';')` —— 那段代码的注释自己承认
+/// 「不处理字符串字面量与注释中的分号」，于是
+/// `INSERT INTO t VALUES('a;b')` 会被切成两条。
+///
+/// 这**不是**完整的 SQL 解析器：它不做词法分析，只跟踪四种定界状态
+/// （单引号串、双引号标识符、`--` 行注释、`/* */` 块注释）。
+/// 已知的不足：块注释不嵌套（SQLite 本身也不嵌套）；`[]` 括号标识符
+/// 里的分号不处理（SQLite 允许 `[]` 标识符，但里面放分号极罕见）。
+fn split_statements(sql: &str) -> Vec<&str> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+
+        if in_line_comment {
+            if c == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if c == b'*' && next == Some(b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if c == b'\'' {
+                // '' 是转义的单引号，不是结束。
+                if next == Some(b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == b'"' {
+                // "" 是转义的双引号，不是结束。
+                if next == Some(b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match c {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'-' if next == Some(b'-') => {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            b'/' if next == Some(b'*') => {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            b';' => {
+                // 切片边界都落在 ASCII 上（`;` 是 ASCII，`start` 要么是 0
+                // 要么是某个 `;` 之后），所以按字节切一定是字符边界。
+                let piece = sql[start..i].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let tail = sql[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn password_source_name(source: &PasswordSource) -> &'static str {
+    match source {
+        PasswordSource::Arg(_) => "argv（-password=）",
+        PasswordSource::Stdin => "stdin（-password-stdin）",
+    }
+}
+
+/// DEK 指纹：SHA-256 的前 8 字节，16 个 hex 字符。
+///
+/// 指纹**不是秘密**，所以 `--debug` 打它不需要警告。完整 DEK 只走
+/// `-reveal-keys`（sev-02 决定 2）。
+fn dek_fingerprint(dek: &[u8]) -> String {
+    let digest = Sha256::digest(dek);
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn preview(sql: &str) -> String {

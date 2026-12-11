@@ -219,3 +219,65 @@ stdout+stderr 都不含它。`run_sev` 助手已经分离了三个流，够用�
 
 **两个缺口均已决**（sev-01 Amendment 决定 8、9），所以本清单**全部 33 条用例可以落地**，
 无阻塞项。用例总数从 31 增至 33（`help_exits_zero`、`recovery_arg_and_stdin_are_mutually_exclusive`）。
+
+## E. GREEN 阶段的实测结果与四条修正（2026-12-11）
+
+### 结果
+
+| 阶段 | 结果 |
+|---|---|
+| RED（提交 `2a20041`） | 33 条中 **30 红 3 绿**，`cargo test` 退出 101 |
+| GREEN | 33 条中 **5 红**，绿基线 `sev_cli.rs` 6/6 未破 |
+| 修完 4 条测试侧错误后 | **全绿**；全量套件 138 个测试 exit 0 |
+| `cargo fmt --check` | 通过 |
+| `cargo clippy --all-targets -- -D warnings` | **通过（exit 0）** |
+
+用例总数 **33 → 34**（新增 `csv_single_null_column_is_quoted_empty`）。
+
+### ⚠️ 一个既有失败，不是本次造成的
+
+`cargo clippy --all-targets --all-features -- -D warnings` **失败**，
+5 个错误全在 `src/hardware/mac_keychain.rs`（`fallback_store` 从未被读、
+`lock_error` 从未被用、三处 `needless_return`）。
+
+**已实测确认是既有问题**：把本次全部改动 `git stash` 掉之后，基线上
+`--all-features` 同样报这些错。它们只在 `keychain` feature 下编译出来，
+与本次 CLI 重构无关。按「不顺手重写无关模块」**未修**。
+
+### 四条修正 —— 全是测试侧的错，不是实现的错
+
+1. **新增用例 34**：钉住「单列 NULL 写成 `""`」这条 csv crate 的有意行为
+   （见 [sev-03 的实施期细化](sev-03-output-format-schema.md)）。
+
+2. **用例 25 的短片段断言产生假阳性。** 原断言检查口令后 6 字符是否出现，
+   而 `PASSWORD` 的后 6 字符是 `ssword` —— **"password" 这个词本身就含 `ssword`**，
+   于是警告文案里的 `-password-stdin` 把它撞倒了。
+   修法：披露测试改用高熵口令 `DISCLOSURE_PASSWORD`，其片段不可能与英文词碰撞。
+   **教训：用短片段做泄漏检测，只有当片段足够独特时才有意义。**
+
+3. **用例 1 的 `!err.contains("口令:")` 也产生假阳性**：usage 文案里有
+   「口令: 每个 action 都必须提供」，那是合法文案。
+   修法：改成 `!err.starts_with("口令")` —— 旧 Prompt 路径的签名是
+   `eprint!("口令: ")`，它是 stderr 的**第一个**输出，前面没有「用法错误:」前缀。
+
+4. **用例 26/27 的 DEK 提取源从 stdout 改到 stderr**：DEK 已按 sev-02
+   决定 1 移到 stderr，测试若还从 stdout 取就取不到。
+   「stdout 不得含 DEK」这件事由用例 28 单独守。
+
+### 手工冒烟（测试之外的独立证据）
+
+```
+id,name,note
+1,alice,
+2,bob,"hi; there, ""quoted"""
+```
+NULL → 裸空字段；分号保留；逗号加引号；内部引号 doubling。
+
+```
+[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]
+```
+裸数组，无 `row_count` 包装。
+
+`INSERT INTO users VALUES (3, 'x;y', 'z')` → 「受影响 1 行」，
+随后 `count(*)` = 3 —— **证明字面量里的分号没有切断语句**，
+`split(';')` 的老 bug 真的修掉了。

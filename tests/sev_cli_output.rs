@@ -175,10 +175,7 @@ fn output_unknown_extension_rejected() {
 
         let (code, _out, err) = query_to(&path, "SELECT id FROM t", &target);
 
-        assert_ne!(
-            code, 0,
-            "扩展名 `{name}` 必须被拒绝，实际退出 0"
-        );
+        assert_ne!(code, 0, "扩展名 `{name}` 必须被拒绝，实际退出 0");
         assert_recognised_not_unknown(&err, &format!("扩展名 {name}"));
 
         let _ = fs::remove_file(&target);
@@ -278,7 +275,11 @@ fn csv_output_has_header_row() {
 
     let lines: Vec<String> = read_out(&target).lines().map(str::to_string).collect();
     assert_eq!(lines.len(), 2, "应是一行表头 + 一行数据，实际: {lines:?}");
-    assert_eq!(lines[0], "id,name", "表头应取自 column name，实际: {:?}", lines[0]);
+    assert_eq!(
+        lines[0], "id,name",
+        "表头应取自 column name，实际: {:?}",
+        lines[0]
+    );
     assert_eq!(lines[1], "1,alice", "数据行实际: {:?}", lines[1]);
 
     let _ = fs::remove_file(&path);
@@ -357,7 +358,8 @@ fn csv_repeated_column_names_verbatim() {
 
     let lines: Vec<String> = read_out(&target).lines().map(str::to_string).collect();
     assert_eq!(
-        lines[0], "id,id",
+        lines[0],
+        "id,id",
         "重复列名应原样输出，实际表头: {:?}",
         lines.first()
     );
@@ -366,17 +368,57 @@ fn csv_repeated_column_names_verbatim() {
     let _ = fs::remove_file(&target);
 }
 
-/// 用例 19 —— CSV 里 NULL 是**空串**，不是 `\N`。
+/// 用例 19 —— CSV 里 NULL 是**空字段**，不是 `\N`。
 ///
 /// 守的失效模式：输出 `\N` 字面量。`\N` 需要消费方显式配置才认，
 /// 不配置就会把这两个字符当真实数据灌进去 —— 比 NULL/空串歧义更糟。
+///
+/// 用**两列**，让空字段不是「记录里唯一的字段」，这样 csv crate 不会给它加引号。
+/// 单列的情形由下面的 `csv_single_null_column_is_quoted_empty` 单独覆盖。
 #[test]
 fn csv_null_is_empty_string() {
     let path = seed_vault(
         "csv-null",
-        "CREATE TABLE t(name TEXT); INSERT INTO t VALUES (NULL);",
+        "CREATE TABLE t(id INTEGER, name TEXT); INSERT INTO t VALUES (1, NULL);",
     );
     let target = temp_path("csv-null", "csv");
+
+    let (code, _out, err) = query_to(&path, "SELECT id, name FROM t", &target);
+    assert_eq!(code, 0, "应成功，实际 {code}。stderr: {err}");
+
+    let content = read_out(&target);
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 2, "应是一行表头 + 一行数据，实际: {content:?}");
+    assert_eq!(
+        lines[1], "1,",
+        "NULL 在 CSV 里是空字段，实际: {:?}。文档须写明「空字段 = NULL 或空字符串，本格式无法区分」",
+        lines[1]
+    );
+    assert!(
+        !content.contains("\\N"),
+        "不得输出 \\N 字面量 —— 未配置的消费方会把它当真实数据，实际: {content:?}"
+    );
+
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&target);
+}
+
+/// 单列且值为 NULL 时，CSV 写出 `""` 而**不是**空行。
+///
+/// 这是 csv crate 的**有意行为**，不是 bug。`csv-1.4.0/src/writer.rs:331-332`
+/// 写明：除非 quote style 是 `Never`，**记录里唯一的空字段会被加引号**。
+/// csv-core 的 `QuoteStyle::Necessary` 文档给了理由：空记录与
+/// 「一行一空字段」无法区分。
+///
+/// 消费方解析 `""` 得到的就是空串，语义正确。本用例把这条行为钉住，
+/// 免得将来有人「修」成空行 —— 那会让单列 NULL 与空行混淆。
+#[test]
+fn csv_single_null_column_is_quoted_empty() {
+    let path = seed_vault(
+        "csv-null-one",
+        "CREATE TABLE t(name TEXT); INSERT INTO t VALUES (NULL);",
+    );
+    let target = temp_path("csv-null-one", "csv");
 
     let (code, _out, err) = query_to(&path, "SELECT name FROM t", &target);
     assert_eq!(code, 0, "应成功，实际 {code}。stderr: {err}");
@@ -385,13 +427,9 @@ fn csv_null_is_empty_string() {
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(lines.len(), 2, "应是一行表头 + 一行数据，实际: {content:?}");
     assert_eq!(
-        lines[1], "",
-        "NULL 在 CSV 里是空串，实际: {:?}。文档须写明「空串 = NULL 或空字符串，本格式无法区分」",
+        lines[1], "\"\"",
+        "单列 NULL 应写成 `\"\"`（空行会与「一行一空字段」混淆），实际: {:?}",
         lines[1]
-    );
-    assert!(
-        !content.contains("\\N"),
-        "不得输出 \\N 字面量 —— 未配置的消费方会把它当真实数据，实际: {content:?}"
     );
 
     let _ = fs::remove_file(&path);
