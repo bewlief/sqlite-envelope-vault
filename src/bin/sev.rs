@@ -248,6 +248,8 @@ fn usage_text() -> &'static str {
              文件已存在时拒绝覆盖。给了 -sql 时执行建库语句，\n      \
              **任一条失败会删掉刚创建的文件**，不留一个没有 schema 的库。\n\n\
      敏感信息: 完整 DEK 只走 -reveal-keys，且走 stderr；--debug 只给 DEK 指纹。\n      \
+               **指纹只在 -action=check 提供** —— 那是唯一直接读头部、手里握着 DEK 的 action。\n      \
+               create 与 query 的 --debug 给的是文件/语句层面的诊断，不含密钥材料。\n      \
                口令的任何形式都不输出（只允许长度与来源）。救灾码只走 stdout。\n\n\
      退出码: 0 成功（含 -help） / 1 用法错误 / 2 认证失败 / 3 文件问题 / 4 SQL 失败"
 }
@@ -772,6 +774,14 @@ fn action_create(args: &Args) -> Result<(), CliError> {
     if args.debug {
         let len = fs::metadata(&args.file).map(|m| m.len()).unwrap_or(0);
         // 口令只报**长度与来源**，绝不报值或任何片段（sev-02 决定 5）。
+        //
+        // **这里没有 DEK 指纹，是有意的。** `--debug` 的指纹只在 `check` 提供：
+        // `action_check` 自己读头部前 4096 字节并直接调
+        // `Envelope::unlock_with_password`，所以 DEK 就在手里。
+        // 而本函数走的是 `Vault::create`，DEK 在库内部生成、不返回。
+        // 要在这里给指纹就得把读头部的逻辑再抄一遍 —— 那是 `action_check`
+        // 已经踩过坑的地方（整文件读入曾导致分配失败 abort），不值得复制。
+        // 用户已明确决定**不扩这个功能**，所以限定写进 usage 与地图。
         eprintln!(
             "[debug] 文件: {}（{} 字节）\n\
              [debug] 口令来源: {}，长度 {}\n\
@@ -902,6 +912,10 @@ fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
     }
 
     if args.debug {
+        // **这里没有 DEK 指纹，是有意的。** 同 `action_create`：指纹只在
+        // `action_check` 提供，因为只有它直接读头部、手里握着 DEK。
+        // 本函数的 DEK 在 `Vault::open` 内部解出后即被丢弃，不向外暴露。
+        // 用户已明确决定不扩这个功能。
         eprintln!(
             "[debug] 语句 {} 条，输出 {} 行，格式 {}",
             statements.len(),

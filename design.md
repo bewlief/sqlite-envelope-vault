@@ -139,6 +139,27 @@ drop(conn);
 Vault::unbind_hardware_provider(db_path, password, &provider)?;
 ```
 
+### 5. 命令行工具 `sev`
+
+库之外还有一个面向用户的二进制 `sev`。**它的完整契约不在本文档展开** ——
+那是 [sev CLI 重构地图](docs/wayfinder/sev-cli-redesign.md) 与它的四张票的职责，
+用法速查在 [README.md](README.md)。这里只记三条设计上值得知道的约束。
+
+**三个 action，不多不少**：`check`（三层诊断）/ `create` / `query`。
+曾经有第四个 `ddl`（导出 `sqlite_master` 的建表语句），**已删除** ——
+它的意图由 `query -sql="SELECT sql FROM sqlite_master"` 覆盖，
+而且后者能配合 `-output` 存盘，比原实现更有用。
+
+**`-output` 只有 `query` 支持**。`check` 与 `create` 给了就报错，
+**不是静默忽略**。理由：一个被接受但丢弃的 flag 会让脚本以为结果写盘成功了，
+而实际上没有。
+
+**敏感信息的去向是契约的一部分，不是实现细节**：完整 DEK 只走
+`-reveal-keys` 且走 **stderr**（走 stdout 会被 `> result.csv` 混进数据文件）；
+`--debug` 只给 DEK 指纹且**只在 `check` 提供**；口令的任何形式都不输出。
+这些在 sev-02 那张票里逐条定过，并在 `tests/sev_cli_contract.rs`
+里有可执行断言守着。
+
 ## 项目结构
 
 ```text
@@ -171,14 +192,23 @@ sqlite-envelope-vault/
 │   │   └── mock.rs            # MockHardwareProvider
 │   ├── main.rs                # 端到端示例
 │   └── bin/
-│       └── sev.rs             # CLI：check（三层）/ ddl / query / create
+│       ├── sev.rs             # CLI：check（三层诊断）/ create / query
+│       └── sev/
+│           └── output.rs      # -output 的 CSV / JSON 序列化
 └── tests/
     ├── vault_tests.rs              # API 与负向用例
     ├── security_probe.rs           # 伴生文件泄漏与崩溃行为实测（8 场景）
     ├── header_forgery_probe.rs     # 头部伪造拦截（含攻击可行性半断言）
     ├── property_boundary.rs        # 畸形输入属性测试
-    └── sev_cli.rs                  # CLI 退出码与输出契约
+    ├── sev_cli.rs                  # CLI 退出码与输出契约（基线，6 条）
+    ├── sev_cli_contract.rs         # CLI 参数契约与披露边界（18 条）
+    └── sev_cli_output.rs           # -output 的 CSV / JSON schema（16 条）
 ```
+
+> `src/bin/sev/output.rs` 的位置需要一条 `#[path = "sev/output.rs"]` 才能被
+> `sev.rs` 找到：`src/bin/` 是 Cargo 自动发现 bin target 的目录，把 `output.rs`
+> 直接放那里会多出一个名为 `output` 的二进制；放子目录里 Cargo 不会自动发现，
+> 但 rustc 的模块解析也不会去那里找。
 
 ## 物理文件布局规范
 

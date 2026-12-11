@@ -94,6 +94,15 @@ parent: [sev-cli-redesign](../sev-cli-redesign.md)
 | **DEK 指纹** | ✗ | ✓ | ✗ | ✓ | ✓ |
 | **救灾码** | ✓（仅 `create`，一次性） | ✗ | ✗ | ✗ | ✗ |
 
+> **2026-12-11 范围限定（用户决定：不扩功能）**：上表「DEK 指纹」行的
+> `--debug` 列 **只在 `-action=check` 成立**。`create` 与 `query` 的 `--debug`
+> 不含任何密钥材料，只给文件/语句层面的诊断。
+>
+> 理由与限定记录见[地图 Notes §2](../sev-cli-redesign.md)。简言之：只有
+> `action_check` 直接读头部、手里握着 DEK；另两个 action 的 DEK 在库内部
+> 生成或解出后即丢弃，要拿指纹就得复制读头部的逻辑，而那段代码正是
+> 「整文件读入导致 abort」踩坑之处。
+
 ### 四条决定
 
 1. **DEK 走 stderr，不走 stdout。**

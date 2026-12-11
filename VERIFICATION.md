@@ -78,12 +78,23 @@ breaking change，需单独排期。
 
 ## 五、质量门禁（已执行）
 
+2026-12-11 实测，**两种 feature 配置都跑**：
+
 ```
-cargo fmt --check                             clean
-cargo clippy --all-targets -- -D warnings     0 errors
-cargo test                                    63 lib + 13 集成，全部通过
-cargo run --bin sqlite-envelope-vault         8 步端到端演示通过
+cargo fmt --check                                      clean
+cargo clippy --all-targets -- -D warnings               0 errors（回退配置）
+cargo clippy --all-targets --all-features -D warnings   0 errors（原生配置）
+cargo test                                              137 passed / 0 failed
+cargo test --all-features                               137 passed / 0 failed
+cargo run --bin sqlite-envelope-vault                   8 步端到端演示通过（exit 0）
 ```
+
+分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe
++ 6 sev CLI 基线 + 18 sev CLI 契约 + 16 sev CLI 输出 + 13 vault_tests。
+
+> 此前这里记的是「63 lib + 13 集成」，那是安全加固与 sev CLI 重构之前的数字。
+> `--all-features` 此前**既红又没人跑**：5 处 clippy 错误 + 1 条测试失败，
+> 两者都已修，见第七节。
 
 ## 六、未能执行的检查（明确标注原因）
 
@@ -92,21 +103,43 @@ cargo run --bin sqlite-envelope-vault         8 步端到端演示通过
 | `cargo miri test` | **未执行** | stable 工具链在 `aarch64-apple-darwin` 上无 miri 组件，`rustup component add miri` 报不可用。需 nightly。**VFS 的偏移运算因此未经 UB 检测** |
 | `cargo geiger` | 未执行 | 未安装。仅以 grep 确认第一方无 `unsafe` |
 | `cargo deny` | 未执行 | 未安装。许可证与重复依赖未审 |
-| `proptest` 属性测试 | 未执行 | 需新增依赖，属未授权变更 |
+| `proptest` 属性测试 | ~~未执行~~ | **已执行**，见第五节的 3 条。此前记「需新增依赖，属未授权变更」已陈旧：`proptest` 早就是 dev-dependency，`tests/property_boundary.rs` 一直在跑 |
 | `cargo fuzz` VFS 读路径 | 未执行 | 需 nightly + 新增依赖 |
 | Python 独立重实现交叉核对 | 未执行 | 环境无 `argon2` / `cryptography` / `pycryptodome`，且 XChaCha20 需自行实现 HChaCha20 |
 | Argon2id RFC 9106 官方向量 | 未执行 | 未接入 |
 | XChaCha20-Poly1305 官方向量 | 未执行 | 未接入 |
-| `--features keychain` | **失败** | 见下 |
+| `--features keychain` | ~~失败~~ | **已通过**（137/0），见第七节第 1 条 |
 
 ## 七、已知问题与不确定性
 
-### 1. `keychain` 特性不可用
+### 1. ~~`keychain` 特性不可用~~ —— 已修（2026-12-11）
 
-`--features keychain` 下 1 条测试失败。根因：解析出的 `keyring` 无
-`security-framework` 依赖，`apple-native` 未启用，特性静默退回到 keyring
-内置存储而非 macOS Keychain，且该存储下 `get_or_create_key` 不幂等。
-默认特性不受影响。
+原记录：`--features keychain` 下 1 条测试失败，根因是 `keyring` 的
+`apple-native` 未启用，特性静默退回到内置 mock 存储而非 macOS Keychain。
+
+**已修，现在 `cargo test --all-features` 是 137/0。**
+
+根因查实到源码行：`keyring-3.6.3/src/lib.rs:279-280` 写着
+
+```rust
+#[cfg(all(target_os = "macos", not(feature = "apple-native")))]
+pub use mock as default;
+```
+
+而 mock 把秘密存在**实例字段**里（`mock.rs:50-51` 的 `inner: Mutex<RefCell<MockData>>`），
+本工具的 `native_get` / `native_set` 却**每次调用都新建** `keyring::Entry` ——
+set 写进的那个实例当场被丢弃，下一次 get 面对全新空 mock 返回 `NoEntry`，
+于是 `get_or_create_key` 每次都生成新随机密钥，`get_or_create_is_idempotent` 必然失败。
+
+**修法**：`Cargo.toml` 增加一张 target 表，只在 macOS 上给 `keyring` 启用
+`apple-native`。与 keyring 自己按 target 声明 `security-framework` 的做法一致
+（macos 用 v3、ios 用 v2），所以不会在 Linux 上拉一个编不过来的 crate。
+
+**授权与副作用**：验证需要向登录钥匙串写入真实条目并可能弹出系统授权框 ——
+那是修改仓库之外的系统，**经用户明确授权后才跑**。该测试已加 `delete_key`
+清理，所以不会在钥匙串里累积条目。
+
+详细记录见 [HANDOFF.md](HANDOFF.md) 缺口 1。
 
 ### 2. 无跨进程锁
 

@@ -40,11 +40,25 @@ wayfinder 默认只产出决策。本 effort 显式授权：票可以携带执�
 | **`-password`** | **每个 action 都必需** |
 | **`-sql` 区分文件与语句** | `@` 前缀约定：`-sql=@schema.sql` 读文件，`-sql=CREATE TABLE...` 是语句本身 |
 | **`-output` 格式** | 只支持 `.csv` 与 `.json`，按扩展名判定 |
-| **`--debug`** | 打印三层诊断细节；**不打印口令**；DEK 只给**指纹**（见下） |
+| **`--debug`** | 打印三层诊断细节；**不打印口令**；DEK 只给**指纹**，且**只在 `check` 提供**（见下） |
 
 > **2026-12-11 修正**：本表原先写「`--debug` 含 DEK」，那是用户最初的口头决定。
 > [sev-02](tickets/sev-02-disclosure-boundary.md) 的 Q9 提出指纹折中并明确标注
 > 与原话冲突，用户答复「全部按建议」后**改为指纹方案**。完整 DEK 仍需 `-reveal-keys`。
+
+> **2026-12-11 范围限定（用户决定：不扩功能）**：`--debug` 的 DEK 指纹
+> **只在 `-action=check` 提供**。`create` 与 `query` 的 `--debug` 给的是
+> 文件/语句层面的诊断，**不含任何密钥材料**。
+>
+> 理由：`action_check` 自己读头部前 4096 字节并直接调
+> `Envelope::unlock_with_password`，DEK 就在手里；而 `create` 走
+> `Vault::create`（DEK 在库内部生成、不返回），`query` 走 `Vault::open`
+> （DEK 解出后即丢弃）。要在那两处给指纹就得把读头部的逻辑再抄一遍，
+> 而 `action_check` 那段代码正是「整文件读入导致分配失败 abort」踩坑的地方，
+> 不值得复制。
+>
+> 这条限定写进了 usage 文本、`action_create` / `action_query` 的代码注释
+> 与本表。**上面 Notes §2 原先那句「DEK 只给指纹」没有范围限定，是疏漏。**
 
 ### 3. 现状事实（不要重新推导）
 
