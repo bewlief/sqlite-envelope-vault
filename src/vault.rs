@@ -111,6 +111,7 @@ impl Vault {
     pub fn change_password<P: AsRef<Path>>(path: P, old_pass: &str, new_pass: &str) -> Result<()> {
         let path = path.as_ref();
         ensure_exists(path)?;
+        assert_data_region_present(path)?;
         Envelope::change_password(path, old_pass, new_pass)
     }
 
@@ -122,6 +123,7 @@ impl Vault {
     ) -> Result<()> {
         let path = path.as_ref();
         ensure_exists(path)?;
+        assert_data_region_present(path)?;
         Envelope::change_recovery_key(path, password, new_recovery_key)
     }
 
@@ -141,6 +143,9 @@ impl Vault {
     {
         let path = path.as_ref();
         ensure_exists(path)?;
+        // 必须在 `get_or_create_key` **之前**：否则拒绝绑定时会在硬件里
+        // 留下一把无人引用的孤儿密钥。
+        assert_data_region_present(path)?;
 
         let hw_kek = provider.get_or_create_key(key_id)?;
         Envelope::bind_hardware_key(path, password, provider.provider_id(), key_id, &hw_kek)
@@ -250,10 +255,9 @@ impl Vault {
         //
         // 不拦的后果是实测过的：SQLite 把 0 页当成空库，在写入时**新建一套
         // schema**，于是「库打不开」被伪装成「库是空的」，而且全程不报错。
-        let file_len = file.metadata()?.len();
-        if file_len <= HEADER_SIZE {
-            return Err(VaultError::DataRegionDestroyed { file_len });
-        }
+        // 判据收进 `assert_data_region_present`：变更路径要用同一个函数，
+        // 阈值只该有一处。
+        assert_data_region_present(path)?;
 
         Ok(header)
     }
@@ -309,6 +313,29 @@ pub fn validate_password_strength(password: &str) -> Result<()> {
             provided,
             minimum: MIN_PASSWORD_CHARS,
         });
+    }
+    Ok(())
+}
+
+/// 数据区必须非空 —— **打开路径与变更路径都要查**。
+///
+/// 建库时会写 `application_id` 强制 SQLite 落地第 1 页（见
+/// [`VAULT_APPLICATION_ID`]），所以合法金库必然至少有 1 个数据页。
+/// 0 数据页因此是**确定**的摧毁信号，不是歧义状态。
+///
+/// # 为什么检查必须留在 `Vault` 这一层
+///
+/// 变更路径（[`Vault::change_password`] 等）委托给 `Envelope`，走的是
+/// **`Envelope::read_header`**，那里只做 `read_exact` + `validate_header`，
+/// **没有**这条检查。所以不能指望下层替我们查 —— 检查必须显式出现在每个
+/// 会改动文件的入口上。
+///
+/// 不拦的后果是实测过的：SQLite 把 0 页当成空库，在写入时**新建一套 schema**，
+/// 于是「库打不开」被伪装成「库是空的」，而且全程不报错。
+fn assert_data_region_present(path: &Path) -> Result<()> {
+    let file_len = fs::metadata(path)?.len();
+    if file_len <= HEADER_SIZE {
+        return Err(VaultError::DataRegionDestroyed { file_len });
     }
     Ok(())
 }
@@ -456,7 +483,7 @@ mod tests {
         // 注意别把结论推广到变更路径：`change_password` / `change_recovery_key` /
         // `bind_hardware_provider` 委托给 `Envelope`，走的是 `Envelope::read_header`，
         // 那里**没有**这条检查。见
-        // `mutate_paths_currently_bypass_the_data_region_check`。
+        // `all_credential_and_mutate_paths_refuse_a_destroyed_data_region`。
         let err2 = Vault::open_with_recovery(&path, "recovery-key-9013")
             .expect_err("救灾码路径也必须拒绝");
         assert!(
@@ -468,21 +495,18 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// **记录一个已知缺口**：变更路径绕过了数据区检查。
+    /// 打开路径与变更路径**都**必须拒绝数据区被摧毁的库。
     ///
-    /// `open*` 三条路径走 [`Vault::read_header`]，那里有数据区检查，所以会拒绝。
-    /// 但 `change_password` / `change_recovery_key` / `bind_hardware_provider`
-    /// 委托给 `Envelope` 的对应方法，而那些方法走的是 **`Envelope::read_header`** ——
-    /// 它只做 `read_exact` + `validate_header`，**没有**数据区检查。
+    /// 这条测试起先是用来钉住一个缺口的：`change_password` 委托给 `Envelope`，
+    /// 走 `Envelope::read_header`，那里没有数据区检查，所以改密在数据区已毁的库上
+    /// **静默成功**（已实测）。缺口现已由 `assert_data_region_present` 堵住，
+    /// 测试随之从「断言当前行为」翻转为「断言期望行为」。
     ///
-    /// 所以本测试断言的是**当前行为**（改密在被摧毁的库上仍然成功），
-    /// 不是期望行为。它存在的意义是把这个缺口钉住：等变更路径也接上检查时，
-    /// 这条测试会红，提醒同时更新注释与本文档。
-    ///
-    /// 架构评审把它列为深化候选 1 的最强证据 —— 见
-    /// `docs/wayfinder/` 里记录的建议。
+    /// 保留它的理由：这个缺口源于 `Envelope` 的双寻址模式（读方法收 `&[u8]`、
+    /// 变更方法收 `&Path` 并自己做 I/O），类型上看不出哪种模式适用哪些检查。
+    /// 只要那个形状还在，下一个入口就可能重演同样的分歧。
     #[test]
-    fn mutate_paths_currently_bypass_the_data_region_check() {
+    fn all_credential_and_mutate_paths_refuse_a_destroyed_data_region() {
         let path = temp_path("mutate-gap");
         let conn = Vault::create(&path, "a-strong-enough-password", "recovery-key-9013")
             .expect("建库失败");
@@ -505,15 +529,29 @@ mod tests {
             "open 路径应当拒绝被摧毁的库"
         );
 
-        // 但变更路径不会 —— 这就是缺口。
+        // 变更路径现在也必须拒绝 —— 这是本次修补的目标。
+        //
+        // 曾经它们不拒绝：`change_password` 委托给 `Envelope`，走
+        // `Envelope::read_header`，那里没有这条检查。已实测确认过那个行为，
+        // 现在它被 `assert_data_region_present` 堵住了。
         let changed = Vault::change_password(
             &path,
             "a-strong-enough-password",
             "another-strong-password-2",
         );
         assert!(
-            changed.is_ok(),
-            "当前行为：改密在数据区被摧毁的库上仍然成功（缺口，非期望行为）。实际: {changed:?}"
+            matches!(changed, Err(VaultError::DataRegionDestroyed { .. })),
+            "change_password 必须拒绝被摧毁的库。实际: {changed:?}"
+        );
+
+        let changed_rec = Vault::change_recovery_key(
+            &path,
+            "a-strong-enough-password",
+            "another-recovery-key-9013",
+        );
+        assert!(
+            matches!(changed_rec, Err(VaultError::DataRegionDestroyed { .. })),
+            "change_recovery_key 必须拒绝被摧毁的库。实际: {changed_rec:?}"
         );
 
         let _ = std::fs::remove_file(&path);
