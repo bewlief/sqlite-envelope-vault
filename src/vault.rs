@@ -451,7 +451,12 @@ mod tests {
             "应报数据区被摧毁，实际: {err:?}"
         );
 
-        // 救灾码路径同样必须拒绝 —— 三条凭据路径共用同一个 read_header。
+        // 救灾码路径同样必须拒绝 —— 三条**打开**路径共用本函数，所以都受这条检查约束。
+        //
+        // 注意别把结论推广到变更路径：`change_password` / `change_recovery_key` /
+        // `bind_hardware_provider` 委托给 `Envelope`，走的是 `Envelope::read_header`，
+        // 那里**没有**这条检查。见
+        // `mutate_paths_currently_bypass_the_data_region_check`。
         let err2 = Vault::open_with_recovery(&path, "recovery-key-9013")
             .expect_err("救灾码路径也必须拒绝");
         assert!(
@@ -460,6 +465,53 @@ mod tests {
         );
 
         Vault::forget(&path).ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// **记录一个已知缺口**：变更路径绕过了数据区检查。
+    ///
+    /// `open*` 三条路径走 [`Vault::read_header`]，那里有数据区检查，所以会拒绝。
+    /// 但 `change_password` / `change_recovery_key` / `bind_hardware_provider`
+    /// 委托给 `Envelope` 的对应方法，而那些方法走的是 **`Envelope::read_header`** ——
+    /// 它只做 `read_exact` + `validate_header`，**没有**数据区检查。
+    ///
+    /// 所以本测试断言的是**当前行为**（改密在被摧毁的库上仍然成功），
+    /// 不是期望行为。它存在的意义是把这个缺口钉住：等变更路径也接上检查时，
+    /// 这条测试会红，提醒同时更新注释与本文档。
+    ///
+    /// 架构评审把它列为深化候选 1 的最强证据 —— 见
+    /// `docs/wayfinder/` 里记录的建议。
+    #[test]
+    fn mutate_paths_currently_bypass_the_data_region_check() {
+        let path = temp_path("mutate-gap");
+        let conn =
+            Vault::create(&path, "a-strong-enough-password", "recovery-key-9013").expect("建库失败");
+        drop(conn);
+        Vault::forget(&path).ok();
+
+        // 打开路径确实会拒绝 —— 先证明检查本身是有效的。
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("打开失败");
+        f.set_len(HEADER_SIZE).expect("截断失败");
+        drop(f);
+
+        assert!(
+            matches!(
+                Vault::open(&path, "a-strong-enough-password"),
+                Err(VaultError::DataRegionDestroyed { .. })
+            ),
+            "open 路径应当拒绝被摧毁的库"
+        );
+
+        // 但变更路径不会 —— 这就是缺口。
+        let changed = Vault::change_password(&path, "a-strong-enough-password", "another-strong-password-2");
+        assert!(
+            changed.is_ok(),
+            "当前行为：改密在数据区被摧毁的库上仍然成功（缺口，非期望行为）。实际: {changed:?}"
+        );
+
         let _ = std::fs::remove_file(&path);
     }
 
