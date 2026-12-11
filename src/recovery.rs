@@ -580,32 +580,92 @@ mod tests {
         RecoveryKey::validate_bip39_chinese_24(&compact).expect("连写生成器输出必须合法");
     }
 
+    /// 改一个字必须被校验和拒绝。
+    ///
+    /// # 与 `english_rejects_one_wrong_word` 是同一个 bug
+    ///
+    /// 原版每次用 `generate_bip39_chinese_24()` 生成**随机**短语，改第一个汉字，
+    /// 然后断言被拒。两者走的是**同一个** 8 位校验和
+    /// （`verify_bip39_checksum`，即 `sha256(熵)[0]`），所以有同样的不确定性：
+    /// 改完熵位后哈希首字节碰巧仍吻合的概率约 1/256。
+    /// **实测存活率 3/256 = 1.17%**（普查固定熵种子 0..256，存活的是 11、249、253）。
+    ///
+    /// # 修法
+    ///
+    /// 同英文那条：固定熵经私有的 `entropy_to_indices` + `indices_to_words`
+    /// 构造短语（只换词表为 `CHINESE_WORDS`），断言改成统计形式。
+    /// 固定输入 → 固定结果 → 测试确定。
+    ///
+    /// # 为什么这条确实测到了校验和（值得核实）
+    ///
+    /// 中文词表与英文不同，所以「改一个字」未必落在校验和路径上：
+    /// 若词表里有多字符词，改首字符可能产出一个**不存在的词**，
+    /// 拒绝就会发生在「查词表」阶段而不是校验和阶段 —— 测试因错误的原因而通过。
+    ///
+    /// 已用脚本核实：**2048 个简体中文词全部是单字符**（词长分布 `{1: 2048}`）。
+    /// 所以改一个汉字必然换成另一个**合法**词（`"的"` 与 `"一"` 都在词表里），
+    /// 拒绝只可能来自校验和。
+    ///
+    /// # 下界怎么来的
+    ///
+    /// 普查 256 个固定种子：存活 3 个 → 被拒 253。理论期望存活 256 × 1/256 = 1，
+    /// 观测到 3 属泊松噪声范围。
+    ///
+    /// 下界取 **248**（即最多容忍 8 个存活），留 5 个余量。
+    /// 它仍有真正的判别力：若校验和被削弱到 4 位，存活率会升到约 16/256，
+    /// 被拒数约 240 < 248 → **红**；若校验和彻底失效（全部放行），被拒数是 0 → **红**。
     #[test]
     fn chinese_rejects_one_wrong_char() {
-        let phrase = RecoveryKey::generate_bip39_chinese_24();
-        let mut chars: Vec<char> = phrase.chars().collect();
+        const SEED_COUNT: u16 = 256;
+        const MIN_REJECTED: u16 = 248;
 
-        // 只改第一个**汉字**，保留原有的空格分隔结构。
-        // 若把分隔符也一并吃掉，字符数会变成 46，校验会在"字数不符"这一步
-        // 就返回，根本走不到校验和逻辑——测试会因为错误的原因而通过。
-        let target = chars
-            .iter()
-            .position(|c| !c.is_whitespace())
-            .expect("生成的救灾码至少应有一个非空白字符");
+        let mut rejected = 0u16;
+        let mut survivors: Vec<u16> = Vec::new();
 
-        let first = CHINESE_WORDS[0].chars().next().unwrap();
-        let alt = CHINESE_WORDS[1].chars().next().unwrap();
-        chars[target] = if chars[target] == first { alt } else { first };
+        for seed in 0..SEED_COUNT {
+            let entropy = [seed as u8; ENTROPY_BYTES];
 
-        let joined: String = chars.into_iter().collect();
-        assert_eq!(
-            joined.chars().filter(|c| !c.is_whitespace()).count(),
-            24,
-            "前置条件：改动后仍应是 24 字，否则测的是字数校验而非校验和"
-        );
+            // 先证明构造出来的短语本身合法 —— 否则「被拒」可能只是因为
+            // 短语根本不合法，测试就成了空洞的。
+            let indices = RecoveryKey::entropy_to_indices(&entropy);
+            let phrase = RecoveryKey::indices_to_words(&indices, &CHINESE_WORDS);
+            RecoveryKey::validate_bip39_chinese_24(&phrase)
+                .unwrap_or_else(|e| panic!("固定熵种子 {seed} 构造出的中文救灾码必须合法: {e}"));
+
+            let mut chars: Vec<char> = phrase.chars().collect();
+
+            // 只改第一个**汉字**，保留原有的空格分隔结构。
+            // 若把分隔符也一并吃掉，字符数会变成 46，校验会在"字数不符"这一步
+            // 就返回，根本走不到校验和逻辑 —— 测试会因为错误的原因而通过。
+            let target = chars
+                .iter()
+                .position(|c| !c.is_whitespace())
+                .expect("构造出的救灾码至少应有一个非空白字符");
+
+            let first = CHINESE_WORDS[0].chars().next().unwrap();
+            let alt = CHINESE_WORDS[1].chars().next().unwrap();
+            chars[target] = if chars[target] == first { alt } else { first };
+
+            let joined: String = chars.into_iter().collect();
+
+            // 前置条件：改动后仍应是 24 字，否则测的是字数校验而非校验和。
+            assert_eq!(
+                joined.chars().filter(|c| !c.is_whitespace()).count(),
+                BIP39_WORD_COUNT,
+                "前置条件：种子 {seed} 改动后仍应是 24 字"
+            );
+
+            if RecoveryKey::validate_bip39_chinese_24(&joined).is_err() {
+                rejected += 1;
+            } else {
+                survivors.push(seed);
+            }
+        }
+
         assert!(
-            RecoveryKey::validate_bip39_chinese_24(&joined).is_err(),
-            "改一个字必须被校验和拒绝"
+            rejected >= MIN_REJECTED,
+            "改一个字必须被校验和拒绝：{SEED_COUNT} 个固定种子里只有 {rejected} 个被拒\
+             （下界 {MIN_REJECTED}）。存活的种子: {survivors:?}"
         );
     }
 
