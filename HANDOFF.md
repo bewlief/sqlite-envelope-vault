@@ -1,32 +1,102 @@
 # 交接：当前状态与下一步
 
-> 更新于 2026-12-08。取代此前描述"重构初期"版本的 HANDOFF。
+> 更新于 2026-12-11。取代此前描述"重构初期"版本的 HANDOFF。
 > 历史决策记录在 `git log` 的 commit message、`VERIFICATION.md`
 > 与 `docs/decisions/` 中。
 
 > **安全加固工作请看地图**：[数据文件安全加固](docs/wayfinder/security-hardening.md)。
 > 该地图（2026-12-10 建立）定义了威胁模型、已查实的事实基础、范围外清单，
-> 以及 7 张决策票及其阻塞关系。本文档第三节的「已知缺口」中，
+> 以及 8 张决策票及其阻塞关系，**全部已关闭**。本文档第三节的「已知缺口」中，
 > 属于威胁模型 A/C 的部分已进地图；其余部分（keychain 特性、跨进程锁、
 > BIP-39 互通等）在地图的 Out of scope 里有明确交代与理由。
 
-## ⚠️ 首要事项：工作区有未提交改动
+## 首要事项：工作区干净，但**没有远端**
 
-上一个提交是 `ff25d01`。当前未提交：
+工作区干净。**本仓库未配置任何远端**（`git remote -v` 为空，`.git/config`
+只有 `core.*` 六行），所以「推送」需要先 `git remote add`。
 
-```bash
-cd /Users/xjming/xcodes/rustc/sqlite-envelope-vault
-git status
-#  M HANDOFF.md                        本文档
-#  M design.md                          修正"彻底杜绝"的过度声明
-#  M src/bin/sev.rs                     create action + check 的全零块修复
-#  ?? docs/decisions/0001-...md         journal_mode 取舍的 ADR
-#  ?? tests/security_probe.rs         8 个场景的安全探针
+质量门禁（2026-12-11 实际运行）：
+
+```
+cargo fmt --check                             clean
+cargo clippy --all-targets -- -D warnings     0 errors, 0 warnings
+cargo test                                    103 passed / 0 failed
 ```
 
-`sev --action=create` **已编译并验证通过**（见第二节）。探针文件头部仍标着
-"THROWAWAY — NOT for commit"，但它现在编码的是本项目最关键的安全结论，
-**建议转正**。
+分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe + 6 sev CLI
++ 13 vault_tests。
+
+**未执行**：`--all-features`（`src/hardware/mac_keychain.rs` 有 5 处既有
+`needless_return`，属既有问题）、`cargo miri`、`cargo fuzz`。
+
+## 架构评审：三个 Strong 候选的结果（2026-12-11）
+
+一次静态架构评审（只看模块形状，不看安全）提出 7 个深化候选，其中 3 个
+Strong。**三个都做完了**，每个都有实测支撑而非仅凭推理。
+
+| 候选 | 结果 | 提交 |
+|---|---|---|
+| 1 · 头部合法性收敛到一处 | ✅ **最小修补**（缺口闭合）。完整深化未做 | `a3bcf85` |
+| 2 · 头部有类型而非偏移命名空间 | ✅ 完成 | `a0c0f86` |
+| 3 · 轮换协议自管顺序规则 | ✅ 完成 | `1e2a523` |
+
+### 候选 1：变更路径曾绕过数据区检查
+
+`change_password` / `change_recovery_key` / `bind_hardware_provider` 委托给
+`Envelope`，走的是 `Envelope::read_header`——那里只做 `read_exact` +
+`validate_header`，**没有**数据区检查。所以三者都能在数据区已毁的库上
+**静默成功**（实测确认：`Vault::open` 拒绝，`change_password` 返回 `Ok`）。
+
+修法：检查收进一个具名函数 `assert_data_region_present`，由三条打开路径与
+三条变更路径共同调用，**阈值只存在一处**。
+
+`bind_hardware_provider` 的检查放在 `get_or_create_key` **之前**——放在之后
+会在拒绝时于硬件里留下一把孤儿密钥。
+
+### 候选 2：头部是偏移量命名空间，不是类型
+
+`resolve_block` 返回裸 `&[u8]`，于是每个消费者都自己按偏移索引；`sev` 更在
+`mod layout` 里**手抄了 7 个偏移常量**，注释声称这是「让诊断工具不必依赖库的
+内部常量」——而同一文件上方两行就在从 `envelope` import `MAGIC`/`VERSION`。
+**布局知识一半共享一半手抄，两份之间没有任何联系。**
+
+新增三个类型（纯增量，不改任何现有签名）：`Header<'a>`（零拷贝借用视图）、
+`CredentialSlot<'a>`（Slot 0/1，两者逐字相同）、`HardwareSlot<'a>`（Slot 2，
+多 `provider` 与 `key_id`）。
+
+**Slot 2 刻意没并进 `CredentialSlot`**——强行统一会造出一个「有两个字段永远
+为空」的类型。`mod layout` 已删除。
+
+### 候选 3：轮换协议的四条顺序规则只存在于散文里
+
+`rotate_header` 原先收 `impl FnOnce(&mut [u8])` 闭包，闭包拿到裸的可变块却
+什么也没被告知。**最硬的证据是那条测试**：招牌声明「一次轮换只写一个块，
+与数据库体积无关」无法通过任何公开接口测试（就地覆写不改变文件长度），
+只能去调私有的 `rotate_header`——**测试跨过 seam 是模块形状不对的信号**。
+
+改为 `SlotUpdate<'a>` 枚举（四个变体覆盖全部四种槽位操作，`match` 穷尽，
+新增槽位会编译报错）；`rotate_header` 改为 `pub`，那条招牌属性现在能通过
+真实接口守住。
+
+### 三个候选共同的边界：磁盘布局一个字节都没动
+
+所有封存 / 校验 / 轮换逻辑原样保留。三次改动都只改善**读取与调用方式**。
+
+### 刻意没做的一件事，以及为什么停在这里
+
+**`Envelope` 的双寻址模式**：读方法收 `&[u8]`，变更方法收 `&Path` 并自己做
+文件 I/O。**这是候选 1 那个缺口的根因**——只要形状还在，下一个入口仍可能
+重演「忘了加某个检查」。
+
+三次都刻意跳过它。停在这里的理由：
+
+1. 三个 Strong 候选已闭环，每步都有实测支撑
+2. 它是**唯一还没被任何实测缺陷证明有危害**的一项——候选 1 的缺口是实测出来
+   的，候选 3 的测试跨越是实测出来的，这一项目前只是**推理上的风险**
+3. 改动面最大而收益最不确定，正是该单独评估、不该顺手做掉的那类
+
+若将来要做：把 `Envelope` 的文件 I/O 全部上移到 `Vault`，会牵动 `sev.rs`
+与全部测试。候选 2 和 3 刚给两侧各加了可依附的类型，**时机比评审当时好**。
 
 ## 一、项目现状
 
