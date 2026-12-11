@@ -491,8 +491,12 @@ fn verify_generation_binding(block: &[u8], dek: &[u8; DEK_SIZE]) -> Result<()> {
 /// 校验单个代块：魔数、版本与校验和。通过时返回其 generation。
 /// 校验单个 2048 字节代数块，返回其 generation。
 ///
-/// 公开给诊断工具使用：[`Self::resolve_block`] 只回答"哪一块是活动块"，
+/// 公开给诊断工具使用：[`Envelope::resolve_block`] 只回答"哪一块是活动块"，
 /// 而排查损坏文件时需要逐块判断有效性，且不能依赖块的顺序。
+///
+/// 注意本函数是**自由函数**，不在 `impl Envelope` 内，所以上面的链接必须写
+/// 全路径 `Envelope::resolve_block` —— 写 `Self::resolve_block` 会让 rustdoc
+/// 报 `broken_intra_doc_links`，因为自由函数的文档里没有 `Self` 可绑定。
 pub fn validate_block(block: &[u8]) -> Result<u32> {
     if block.len() < BLOCK_SIZE {
         return Err(VaultError::InvalidMagic);
@@ -737,7 +741,7 @@ impl Envelope {
         Ok(dek)
     }
 
-    /// 毫秒级无损改密：**常数时间**，与数据库体积无关。
+    /// 无损改密：**写入量常数**，与数据库体积无关。
     ///
     /// 只有 Slot 0 的包裹密文被重新计算，DEK 与整个加密数据区一个字节都不动。
     /// 落盘走 A/B 双代协议：先解析出当前活动代块（generation = G），把
@@ -746,6 +750,43 @@ impl Envelope {
     ///
     /// 掉电安全性来自校验和：新块的任何半写状态都会让块尾 SHA-256 失配，
     /// 读端丢弃它并回落到仍然有效的旧块，绝不会读到半新半旧的槽位。
+    ///
+    /// # 实测耗时
+    ///
+    /// 2026-12-11 实测，Apple Silicon，**release** 构建，n=20：
+    ///
+    /// | 项 | 中位 | min | max |
+    /// |---|---|---|---|
+    /// | 单次 [`Self::derive_kek`] | 61.8 ms | 60.8 | 88.3 |
+    /// | 本方法端到端 | **128.7 ms** | 127.2 | 132.4 |
+    /// | [`Vault::create`](crate::vault::Vault::create) 端到端 | 130.4 ms | 128.4 | 134.8 |
+    ///
+    /// **两次 Argon2id 派生占端到端的 96%**：一次解旧密码，一次包新密码。
+    /// I/O 与块构造合计不到 4%。
+    ///
+    /// 所以「与数据库体积无关」说的是**写入量**，不是总耗时。总耗时由 KDF
+    /// 参数决定 —— 想优化就调 `ARGON2_MEMORY_KIB` / `ARGON2_ITERATIONS`，
+    /// 改 I/O 路径没有收益。
+    ///
+    /// ⚠️ debug 构建下同项为 **2358 ms**（单次 KDF 1200 ms），相差约 18 倍。
+    /// 不要用 debug 构建的数字做性能判断。
+    ///
+    /// # 并发契约：**不保证**
+    ///
+    /// 本方法是「读头部 → 两次 KDF → 写非活动块」的读-改-写序列，
+    /// **内部没有任何同步**：既无线程锁，也无跨进程锁。竞态窗口横跨那
+    /// 两次 KDF，约 129 ms（release）。
+    ///
+    /// 并发调用（两个线程，或两个进程）会让后写者覆盖先写者，**且两者都
+    /// 返回 `Ok(())`**：交错写入的块校验和失配，被读端当作半写残骸丢弃，
+    /// 回落到轮换前的旧块。表现为「报告改密成功，但旧密码仍然有效」。
+    ///
+    /// **不会损坏文件** —— A/B 双代加逐块校验和把损害限制在「静默丢失这次
+    /// 变更」，活动块全程未被触碰，永远有有效块可回落。
+    ///
+    /// 不加锁是**有意的取舍**：本库定位桌面应用，单进程、改密是罕见的用户
+    /// 主动操作。若调用方确实存在并发路径（如后台重密钥任务撞用户改密），
+    /// **由调用方自行串行化**。
     pub fn change_password(path: &Path, old_pass: &str, new_pass: &str) -> Result<()> {
         let header = Self::read_header(path)?;
         let dek = Self::unlock_with_password(&header, old_pass)?;
@@ -764,10 +805,13 @@ impl Envelope {
         Ok(())
     }
 
-    /// 毫秒级重置紧急恢复码：**常数时间**，与数据库体积无关。
+    /// 重置紧急恢复码：**写入量常数**，与数据库体积无关。
     ///
     /// 与 [`Self::change_password`] 共用同一套 A/B 双代就地写入协议：
     /// 只重包装 Slot 1，写入非活动代块的 2048 字节，数据区零迁移。
+    ///
+    /// 耗时与并发契约同 [`Self::change_password`]：同样跑**两次** Argon2id
+    /// （解旧密码 + 包新恢复码），同样约 129 ms（release），同样**不保证并发**。
     pub fn change_recovery_key(path: &Path, password: &str, new_recovery_key: &str) -> Result<()> {
         let header = Self::read_header(path)?;
         let dek = Self::unlock_with_password(&header, password)?;

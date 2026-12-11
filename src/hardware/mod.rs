@@ -9,8 +9,22 @@
 //! | 提供商 | 平台 | 状态 |
 //! |---|---|---|
 //! | [`MacKeychainProvider`] | macOS Keychain / Touch ID | 原生（需 `keychain` feature）或模拟 |
-//! | [`WinKeychainProvider`] | Windows 凭据管理器 / DPAPI | 仅骨架，未实现 |
+//! | `WinKeychainProvider` | Windows 凭据管理器 / DPAPI | 仅骨架，未实现 |
 //! | [`MockHardwareProvider`] | 全平台 | 完整，用于测试 |
+//!
+//! ⚠️ **`WinKeychainProvider` 故意不写成链接**，尽管上表另两行都是。
+//! 它位于 `#[cfg(target_os = "windows")]` 之后（见下方 `mod win_keychain`
+//! 与对应的 `pub use`），因此在非 Windows 平台生成文档时**该类型不存在**，
+//! 写成链接会解析失败并报 `rustdoc::broken_intra_doc_links`。
+//!
+//! 这是 **cfg 伪影，不是文档错误**：rustdoc 看不见 `#[cfg]` 的另一侧。同一类
+//! 伪影也出现在 clippy 的假死代码报告上（clippy 同样看不见 cfg 的另一侧），
+//! 那边的处理方式是 cfg 门控字段，而不是 `#[allow]` 抑制。
+//!
+//! **不要"修"回链接** —— 那只会把警告从一个平台搬到另一个平台。同一件事
+//! 在 `lib.rs` 的再导出处也已注明（`WinKeychainProvider` 的 `pub use` 带
+//! `#[cfg(target_os = "windows")]`）。若将来真需要跨平台可点的链接，正解是
+//! 给该类型加一个全平台可见的文档壳，而不是在此处写死路径。
 //!
 //! Linux TPM 2.0 与 macOS Secure Enclave 尚未实现，仅在
 //! [`crate::envelope::hardware_providers`] 中保留标识位。
