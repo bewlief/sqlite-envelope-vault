@@ -7,7 +7,12 @@
 //! 注意：模拟存储**不跨进程持久化**，进程退出即丢失。用它绑定的金库
 //! 必须在别处留有恢复码，否则重启后无法打开。
 
+// 这三个只被 `fallback_store` 字段与它的初始化器使用，而两者都只在非原生
+// 配置下存在 —— 原生配置下它们会变成未使用导入。
+// 文件里已有先例：下面的 `from_hex` 也是按 cfg 导入的。
+#[cfg(not(all(target_os = "macos", feature = "keychain")))]
 use std::collections::HashMap;
+#[cfg(not(all(target_os = "macos", feature = "keychain")))]
 use std::sync::{Arc, RwLock};
 
 use rand::RngCore;
@@ -31,7 +36,21 @@ const KEYRING_SERVICE: &str = "sqlite-envelope-vault";
 pub struct MacKeychainProvider {
     service_name: String,
     access_group: Option<String>,
-    /// 未启用 `keychain` feature 时的进程内回退存储。
+    /// 未启用原生后端时的进程内回退存储。
+    ///
+    /// **cfg 与它唯一的使用点一致**：只有 `get_or_create_key` / `get_key` /
+    /// `delete_key` 的非原生分支读它。在 `--all-features` + macOS 下那些分支
+    /// 被编译掉，字段就成了死代码，clippy 会报 —— 而 clippy 看不见另一个
+    /// cfg 分支，所以那是**假阳性**，不是缺陷。
+    ///
+    /// 给字段加同样的 cfg 是**非抑制**的修法：字段在原生配置下根本不存在，
+    /// 而不是存在但被 `#[allow]` 放行。
+    ///
+    /// 这个谓词在文件里重复出现（`is_native`、三个方法的原生/非原生分支、
+    /// 这里、`new`）。**不要试图 DRY 掉它** —— Rust 的 cfg 属性不接受常量
+    /// 或别名，唯一的办法是 build script 发 cfg alias，
+    /// 为这一处引入构建步骤不划算。
+    #[cfg(not(all(target_os = "macos", feature = "keychain")))]
     fallback_store: Arc<RwLock<HashMap<String, Zeroizing<[u8; DEK_SIZE]>>>>,
 }
 
@@ -54,6 +73,9 @@ impl MacKeychainProvider {
         Self {
             service_name: service_name.into(),
             access_group: None,
+            // cfg 必须与 `fallback_store` 字段完全一致，否则原生配置下
+            // 结构体没有这个字段、初始化器却有它 → 编译错误。
+            #[cfg(not(all(target_os = "macos", feature = "keychain")))]
             fallback_store: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -84,6 +106,10 @@ impl MacKeychainProvider {
         format!("vault-key-{}", to_hex(key_id))
     }
 
+    /// 锁中毒时返回的错误。
+    ///
+    /// cfg 与 `fallback_store` 的使用点一致 —— 它只在非原生分支里被调用。
+    #[cfg(not(all(target_os = "macos", feature = "keychain")))]
     fn lock_error() -> VaultError {
         VaultError::HardwareError("钥匙串存储已中毒".into())
     }
@@ -169,7 +195,7 @@ impl HardwareProvider for MacKeychainProvider {
             rand::thread_rng().fill_bytes(&mut new_key);
             let key = Zeroizing::new(new_key);
             Self::native_set(&account, &key)?;
-            return Ok(key);
+            Ok(key)
         }
 
         #[cfg(not(all(target_os = "macos", feature = "keychain")))]
@@ -194,7 +220,7 @@ impl HardwareProvider for MacKeychainProvider {
 
         #[cfg(all(target_os = "macos", feature = "keychain"))]
         {
-            return Self::native_get(&account)?.ok_or(VaultError::HardwareKeyNotFound);
+            Self::native_get(&account)?.ok_or(VaultError::HardwareKeyNotFound)
         }
 
         #[cfg(not(all(target_os = "macos", feature = "keychain")))]
@@ -212,7 +238,7 @@ impl HardwareProvider for MacKeychainProvider {
 
         #[cfg(all(target_os = "macos", feature = "keychain"))]
         {
-            return Self::native_delete(&account);
+            Self::native_delete(&account)
         }
 
         #[cfg(not(all(target_os = "macos", feature = "keychain")))]

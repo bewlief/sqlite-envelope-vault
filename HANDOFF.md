@@ -15,12 +15,14 @@
 工作区干净。**本仓库未配置任何远端**（`git remote -v` 为空，`.git/config`
 只有 `core.*` 六行），所以「推送」需要先 `git remote add`。
 
-质量门禁（2026-12-11 `sev` CLI 重构后实际运行）：
+质量门禁（2026-12-11 实际运行，**两种 feature 配置都跑**）：
 
 ```
-cargo fmt --check                             clean
-cargo clippy --all-targets -- -D warnings     0 errors, 0 warnings
-cargo test                                    137 passed / 0 failed
+cargo fmt --check                                     clean
+cargo clippy --all-targets -- -D warnings             0 errors  （回退配置）
+cargo clippy --all-targets --all-features -D warnings 0 errors  （原生配置）
+cargo test                                            137 passed / 0 failed
+cargo test --all-features                             136 passed / 1 failed  ← 既有
 ```
 
 分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe + 6 sev CLI 基线
@@ -28,20 +30,39 @@ cargo test                                    137 passed / 0 failed
 
 **未执行**：`cargo miri`、`cargo fuzz`。
 
-**`--all-features` 仍然红，且是既有问题。** `src/hardware/mac_keychain.rs`
-报 5 处：3 处 `needless_return` + 2 处死代码（`fallback_store` 字段、
-`lock_error` 函数）。本文档此前把它笼统记成「5 处 `needless_return`」，不准确。
+### `--all-features` 的 clippy 已修（2026-12-11）
 
-**已查实那 2 处死代码不是 bug**：它们只在
-`#[cfg(not(all(target_os = "macos", feature = "keychain")))]` 分支里被使用
-（`get_or_create_key` / `get_key` / `delete_key` 的非原生路径）。
-在 `--all-features` + macOS 这个组合下那些分支被编译掉，而 clippy 看不见
-另一个 cfg 分支，于是报死代码。**是 cfg 的假阳性。**
+本文档此前记它「红，5 处既有问题」，并笼统写成「5 处 `needless_return`」——
+两个都不准确。**现已修掉，两种配置都 exit 0。**
 
-未修，理由：属平台 cfg 代码、与 CLI 重构无关；且修法只有两条 ——
-`#[allow(dead_code)]` 抑制，或给字段与函数加同样的 cfg（更啰嗦但非抑制）。
-两者都该单独决定，不该顺手做。已实测确认是既有问题：把 CLI 重构的全部改动
-`git stash` 掉之后，基线上 `--all-features` 报同样的错。
+5 处错误的性质与修法：
+
+- **2 处死代码**（`fallback_store` 字段、`lock_error` 函数）——
+  **不是 bug**。它们只在 `#[cfg(not(all(target_os = "macos", feature = "keychain")))]`
+  分支里被使用（`get_or_create_key` / `get_key` / `delete_key` 的非原生路径）。
+  原生配置下那些分支被编译掉，而 clippy 看不见另一个 cfg 分支，于是报死代码。
+  修法是**给字段、初始化器、函数与三个 import 加上同样的 cfg**，
+  而不是 `#[allow(dead_code)]` 抑制 —— 字段在原生配置下根本不存在，
+  比「存在但被放行」更准确。
+- **3 处 `needless_return`** —— 原生 cfg 块末尾的 `return` 确实多余
+  （该块就是函数的尾表达式）。删掉；`if let` 里的**提前 `return` 保留**，
+  它不是尾表达式，删了会改变控制流。
+
+**cfg 谓词在文件里重复了 9 次，这是有意的**：Rust 的 cfg 属性不接受常量或
+别名，唯一的 DRY 办法是 build script 发 cfg alias，为这一处引入构建步骤不划算。
+理由写在 `fallback_store` 字段的文档注释里，免得将来有人「顺手 DRY 掉」。
+
+### `--all-features` 下仍有 1 条测试失败 —— 既有，非本次造成
+
+`hardware::mac_keychain::tests::get_or_create_is_idempotent`：
+两次 `get_or_create_key` 返回**不同的随机密钥**，说明 `native_get` 第二次
+没读回，即 `native_set` 没持久化。
+
+**已实测确认是既有问题**：把 `mac_keychain.rs` 的改动 `git stash` 掉之后，
+基线上同一条测试以同样的签名失败（两次不同的随机密钥）。
+修 clippy 时特意验了这一点，因为本次改动**碰过 `get_or_create_key`**。
+
+根因与修复代价见下面「已知缺口 1」。
 
 ## `sev` CLI 重构：破坏性变更与迁移（2026-12-11）
 
@@ -250,11 +271,19 @@ A/B 双代设计下新建库必然有一个全零块（实测块 1 为 2048 字�
 
 ### 1. `--features keychain` 不可用
 
-`--features keychain` 下 1 条测试失败。根因：解析出的 `keyring` 无
-`security-framework` 依赖，`apple-native` 未启用，特性静默退回到 keyring
-内置存储而非 macOS Keychain。默认特性不受影响。
+`--features keychain` 下 1 条测试失败
+（`hardware::mac_keychain::tests::get_or_create_is_idempotent`）。
+根因：解析出的 `keyring` 无 `security-framework` 依赖，`apple-native` 未启用，
+特性静默退回到 keyring 内置存储而非 macOS Keychain。默认特性不受影响。
+
+**实测表现**：两次 `get_or_create_key` 返回不同的随机密钥 ——
+即 `native_set` 写进去的东西 `native_get` 读不回来。
 
 修复需要引入 target-specific 依赖，且启用真 Keychain 后测试可能弹系统授权框。
+
+> **2026-12-11 更新**：本缺口描述的**测试失败仍在**，但同一配置下的
+> **clippy 失败已修**（见上面「首要事项」）。两者曾被混为一谈 ——
+> 本条目只说测试，clippy 那 5 处是另一回事，且已查实是 cfg 假阳性而非 bug。
 
 ### 2. 口令的 argv 泄漏未根治
 
@@ -325,7 +354,6 @@ TTY 下每个字符都会显示在屏幕上。一条把口令显示在屏幕上�
 |---|---|
 | `cargo miri` | stable 工具链在 aarch64-apple-darwin 上无此组件 |
 | `cargo fuzz` | 需 nightly + 新依赖 |
-| `cargo clippy --all-features` | **跑了，但红** —— 5 处既有问题，见上面的「首要事项」。已查实是 cfg 假阳性，非 bug |
 | Argon2id / XChaCha20 官方向量 | 未接入（价值有限：主要验证的是已有审计的第三方 crate） |
 
 > `proptest` 曾列在这里，理由写「需新依赖」。**那已陈旧**：它早就是
