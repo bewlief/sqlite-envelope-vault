@@ -69,7 +69,7 @@ pub const PHYSICAL_PAGE_SIZE: u64 = LOGICAL_PAGE_SIZE + (NONCE_SIZE + TAG_SIZE) 
 /// 文件魔数。
 pub const MAGIC: &[u8; 8] = b"SEC_SQL4";
 /// 信封格式版本。
-pub const VERSION: u8 = 0x04;
+pub const VERSION: u8 = 0x05;
 
 /// DEK 长度（256-bit）。
 pub const DEK_SIZE: usize = 32;
@@ -104,6 +104,19 @@ const CHECKSUM_SIZE: usize = 32;
 const CHECKSUM_OFFSET: usize = BLOCK_SIZE - CHECKSUM_SIZE;
 /// 校验和覆盖的字节数：代块前 2016 字节。
 const CHECKSUMMED_LEN: usize = CHECKSUM_OFFSET;
+
+/// generation 绑定的 Nonce 落盘位置。
+///
+/// 落在 [`SLOT2_RESERVED_END`] 之后、校验和之前的保留区。该区间在
+/// [`Envelope::rotate_header`] 里每代都会被归零，因此不会残留上一代的字节。
+/// 占用 `1920..1978`（24 字节 Nonce + 34 字节密文），仍在 `CHECKSUM_OFFSET` 之内。
+const GEN_BINDING_NONCE_OFFSET: usize = 1920;
+
+/// 域分隔标签：混进被认证的明文里，使这份绑定无法被挪用到其他 AEAD 用途。
+const GEN_BINDING_LABEL: &[u8] = b"SEV-GENBIND-V5";
+
+/// 绑定密文长度 = 标签 + generation + Poly1305 Tag。
+const GEN_BINDING_WRAPPED_LEN: usize = GEN_BINDING_LABEL.len() + GENERATION_SIZE + TAG_SIZE;
 
 /// Slot 0（日常密码槽）起始偏移，占用 16..144。
 const SLOT0_OFFSET: usize = 16;
@@ -214,6 +227,71 @@ fn seal_block(block: &mut [u8]) {
     block[CHECKSUM_OFFSET..BLOCK_SIZE].copy_from_slice(&checksum);
 }
 
+/// 用 DEK 把代块的 generation 绑定进块内保留区。
+///
+/// # 为什么需要它
+///
+/// 代块校验和是**无密钥** SHA-256（[`block_checksum`]）。攻击者拿到文件后，
+/// 可以改掉 generation 字段再重算校验和，让伪造块在 [`resolve_active`] 的
+/// 「取 generation 最大者」规则下胜出，从而把金库悄悄降级回旧凭据 —— 用户改完
+/// 密码后新密码打不开，或被吊销的槽位重新生效。整个过程没有任何环节会报错。
+///
+/// 这里用 DEK 把 generation 再认证一次。攻击者没有 DEK，造不出能通过校验的
+/// 绑定，伪造块必然暴露。注意这**不防**「把新一代块整个写坏」—— 那种情况下
+/// 旧块自身是自洽的，校验和与绑定都通过；防它需要文件外状态，已明确划出范围。
+///
+/// **必须在 generation 写定之后、[`seal_block`] 之前调用**：校验和覆盖本字段，
+/// 顺序反了校验和就盖不住最终内容。
+fn seal_generation_binding(block: &mut [u8], dek: &[u8; DEK_SIZE]) -> Result<()> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
+    let mut nonce = [0u8; NONCE_SIZE];
+    rand::thread_rng().fill_bytes(&mut nonce);
+
+    let mut plain = Vec::with_capacity(GEN_BINDING_LABEL.len() + GENERATION_SIZE);
+    plain.extend_from_slice(GEN_BINDING_LABEL);
+    plain.extend_from_slice(&block[OFF_GENERATION..OFF_GENERATION + GENERATION_SIZE]);
+
+    let wrapped = cipher
+        .encrypt(XNonce::from_slice(&nonce), plain.as_slice())
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+
+    let start = GEN_BINDING_NONCE_OFFSET;
+    block[start..start + NONCE_SIZE].copy_from_slice(&nonce);
+    block[start + NONCE_SIZE..start + NONCE_SIZE + wrapped.len()].copy_from_slice(&wrapped);
+    Ok(())
+}
+
+/// 校验代块的 generation 绑定。
+///
+/// 只能在**解出 DEK 之后**调用 —— 没有 DEK 就无法验证这份绑定。
+/// 校验失败意味着代块被篡改过（伪造 generation，或把别处的槽位搬了进来），
+/// 一律返回 [`VaultError::AuthenticationFailed`]，不区分具体原因，
+/// 与 [`Envelope::unwrap_dek`] 保持同一套不泄露信息的错误语义。
+fn verify_generation_binding(block: &[u8], dek: &[u8; DEK_SIZE]) -> Result<()> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(dek));
+
+    let start = GEN_BINDING_NONCE_OFFSET;
+    let nonce = &block[start..start + NONCE_SIZE];
+    let wrapped = &block[start + NONCE_SIZE..start + NONCE_SIZE + GEN_BINDING_WRAPPED_LEN];
+
+    let plain = cipher
+        .decrypt(XNonce::from_slice(nonce), wrapped)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+
+    if plain.len() != GEN_BINDING_LABEL.len() + GENERATION_SIZE {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    if &plain[..GEN_BINDING_LABEL.len()] != GEN_BINDING_LABEL {
+        return Err(VaultError::AuthenticationFailed);
+    }
+
+    let bound = &plain[GEN_BINDING_LABEL.len()..];
+    if bound != &block[OFF_GENERATION..OFF_GENERATION + GENERATION_SIZE] {
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(())
+}
+
 /// 校验单个代块：魔数、版本与校验和。通过时返回其 generation。
 /// 校验单个 2048 字节代数块，返回其 generation。
 ///
@@ -254,12 +332,20 @@ fn resolve_active(header: &[u8]) -> Result<ActiveBlock<'_>> {
     }
 
     let mut best: Option<ActiveBlock<'_>> = None;
+    // 「版本不匹配」与「半写残骸」是完全不同的故障：前者要用户去升级或重建，
+    // 后者是掉电的正常产物、另一块往往还能用。两块都不可用时必须把前者优先报出来，
+    // 否则用户只看到笼统的「没有有效块」，无从判断该升级还是该重建。
+    let mut version_mismatch: Option<u8> = None;
     for index in 0..BLOCK_COUNT {
         let offset = index * BLOCK_SIZE;
         let block = &header[offset..offset + BLOCK_SIZE];
         // 校验失败的块被有意丢弃，不向上冒泡：另一块可能仍然完好。
         let generation = match validate_block(block) {
             Ok(generation) => generation,
+            Err(VaultError::UnsupportedVersion(found)) => {
+                version_mismatch.get_or_insert(found);
+                continue;
+            }
             Err(_) => continue,
         };
 
@@ -277,7 +363,13 @@ fn resolve_active(header: &[u8]) -> Result<ActiveBlock<'_>> {
         }
     }
 
-    best.ok_or(VaultError::NoValidHeaderBlock)
+    match best {
+        Some(block) => Ok(block),
+        None => Err(version_mismatch.map_or(
+            VaultError::NoValidHeaderBlock,
+            VaultError::UnsupportedVersion,
+        )),
+    }
 }
 
 /// 信封编解码器：KEK 派生、DEK 包裹/解封，以及头部信封的读写。
@@ -394,6 +486,7 @@ impl Envelope {
             block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&nonce_rec);
             block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped_rec);
 
+            seal_generation_binding(block, &dek)?;
             seal_block(block);
         }
 
@@ -415,7 +508,11 @@ impl Envelope {
         let wrapped = &block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE];
 
         let kek = Self::derive_kek(password, salt)?;
-        Self::unwrap_dek(&kek, nonce, wrapped)
+        let dek = Self::unwrap_dek(&kek, nonce, wrapped)?;
+        // 解出 DEK 之后才可能验证代块绑定 —— 这是挡住「伪造 generation 的头部接管」
+        // 的唯一时机：没有 DEK 就无从校验那份绑定。
+        verify_generation_binding(block, &dek)?;
+        Ok(dek)
     }
 
     /// 使用紧急恢复码解锁 Slot 1。
@@ -433,7 +530,9 @@ impl Envelope {
         let wrapped = &block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE];
 
         let kek = Self::derive_kek(recovery_key, salt)?;
-        Self::unwrap_dek(&kek, nonce, wrapped)
+        let dek = Self::unwrap_dek(&kek, nonce, wrapped)?;
+        verify_generation_binding(block, &dek)?;
+        Ok(dek)
     }
 
     /// 毫秒级无损改密：**常数时间**，与数据库体积无关。
@@ -450,7 +549,7 @@ impl Envelope {
         let dek = Self::unlock_with_password(&header, old_pass)?;
         let (salt, nonce, wrapped) = Self::rewrap_with(&dek, new_pass)?;
 
-        Self::rotate_header(path, &header, |block| {
+        Self::rotate_header(path, &header, &dek, |block| {
             block[SLOT0_ACTIVE] = SLOT_ACTIVE;
             block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(&salt);
             block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
@@ -468,7 +567,7 @@ impl Envelope {
         let dek = Self::unlock_with_password(&header, password)?;
         let (salt, nonce, wrapped) = Self::rewrap_with(&dek, new_recovery_key)?;
 
-        Self::rotate_header(path, &header, |block| {
+        Self::rotate_header(path, &header, &dek, |block| {
             block[SLOT1_ACTIVE] = SLOT_ACTIVE;
             block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(&salt);
             block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
@@ -490,7 +589,9 @@ impl Envelope {
         let nonce = &block[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE];
         let wrapped = &block[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE];
 
-        Self::unwrap_dek(hw_kek, nonce, wrapped)
+        let dek = Self::unwrap_dek(hw_kek, nonce, wrapped)?;
+        verify_generation_binding(block, &dek)?;
+        Ok(dek)
     }
 
     /// 将数据库绑定至硬件安全槽：用 hw_kek 包裹 DEK 写入 Slot 2。
@@ -507,7 +608,7 @@ impl Envelope {
         let dek = Self::unlock_with_password(&header, password)?;
         let (nonce, wrapped) = Self::wrap_dek(hw_kek, &dek)?;
 
-        Self::rotate_header(path, &header, |block| {
+        Self::rotate_header(path, &header, &dek, |block| {
             block[OFF_FLAGS] |= flags::HW_ACTIVE;
             block[SLOT2_ACTIVE] = SLOT_ACTIVE;
             block[SLOT2_PROVIDER] = provider;
@@ -525,9 +626,10 @@ impl Envelope {
         let header = Self::read_header(path)?;
 
         // 解绑属于特权操作，必须能用主密码验证权限。
-        let _ = Self::unlock_with_password(&header, password)?;
+        // DEK 要留下来：新一代块得靠它重新封 generation 绑定。
+        let dek = Self::unlock_with_password(&header, password)?;
 
-        Self::rotate_header(path, &header, |block| {
+        Self::rotate_header(path, &header, &dek, |block| {
             block[OFF_FLAGS] &= !flags::HW_ACTIVE;
             block[SLOT2_OFFSET..SLOT2_RESERVED_END].fill(0);
         })?;
@@ -583,7 +685,12 @@ impl Envelope {
     /// 回落到仍然有效的旧块。
     ///
     /// 返回写入的字节数（恒为 [`BLOCK_SIZE`]），便于测试直接度量写入量。
-    fn rotate_header(path: &Path, header: &[u8], mutate: impl FnOnce(&mut [u8])) -> Result<usize> {
+    fn rotate_header(
+        path: &Path,
+        header: &[u8],
+        dek: &[u8; DEK_SIZE],
+        mutate: impl FnOnce(&mut [u8]),
+    ) -> Result<usize> {
         let active = resolve_active(header)?;
         let target_offset = inactive_block_offset(active.offset);
         let next_generation = active
@@ -599,6 +706,8 @@ impl Envelope {
         next[SLOT2_RESERVED_END..CHECKSUM_OFFSET].fill(0);
 
         mutate(&mut next);
+        // generation 绑定必须在校验和之前封：校验和覆盖这个字段。
+        seal_generation_binding(&mut next, dek)?;
         // 校验和必须最后算：它覆盖的是即将落盘的全部有效内容。
         seal_block(&mut next);
 
@@ -1016,7 +1125,9 @@ mod tests {
         let mut written = Vec::new();
         for path in [&small, &large] {
             let header = Envelope::read_header(path).unwrap();
-            let bytes = Envelope::rotate_header(path, &header, |_| {}).unwrap();
+            // rotate_header 现在要用 DEK 重新封 generation 绑定。
+            let dek = Envelope::unlock_with_password(&header, "pw").unwrap();
+            let bytes = Envelope::rotate_header(path, &header, &dek, |_| {}).unwrap();
             written.push(bytes);
         }
 
