@@ -346,6 +346,51 @@ impl<'a> HardwareSlot<'a> {
     }
 }
 
+/// 一次代块轮换要写入的内容。
+///
+/// 调用方只描述**什么**变；字节去哪、封存何时跑、generation 怎么递增，
+/// 全部由轮换协议自己决定。
+///
+/// # 为什么要这个类型
+///
+/// 原先 [`Envelope::rotate_header`] 收一个 `impl FnOnce(&mut [u8])` 闭包，
+/// 闭包拿到裸的可变块却**什么也没被告知**。四条顺序规则 ——
+///
+/// 1. 闭包在封 generation 绑定**之前**跑
+/// 2. 绑定在校验和**之前**封
+/// 3. 填充区已代调用方归零
+/// 4. 不许碰校验和字段
+///
+/// 只存在于模块头注释与三个函数的文档里，**没有一处强制执行**。未来的调用方
+/// 可以无声地违反其中任何一条。
+///
+/// 四个变体恰好覆盖全部四种槽位操作，所以 `match` 穷尽：新增槽位会编译报错，
+/// 而不是悄悄走到一个「什么都没写」的分支。
+#[derive(Debug, Clone, Copy)]
+pub enum SlotUpdate<'a> {
+    /// 重包装 Slot 0（改密）。
+    Password {
+        salt: &'a [u8],
+        nonce: &'a [u8],
+        wrapped: &'a [u8],
+    },
+    /// 重包装 Slot 1（改救灾码）。
+    Recovery {
+        salt: &'a [u8],
+        nonce: &'a [u8],
+        wrapped: &'a [u8],
+    },
+    /// 绑定 Slot 2 并置起硬件槽标志。
+    BindHardware {
+        provider: u8,
+        key_id: &'a [u8],
+        nonce: &'a [u8],
+        wrapped: &'a [u8],
+    },
+    /// 解绑 Slot 2 并清除硬件槽标志。
+    UnbindHardware,
+}
+
 // ---------------------------------------------------------------------------
 // 代块编解码原语
 // ---------------------------------------------------------------------------
@@ -705,12 +750,16 @@ impl Envelope {
         let dek = Self::unlock_with_password(&header, old_pass)?;
         let (salt, nonce, wrapped) = Self::rewrap_with(&dek, new_pass)?;
 
-        Self::rotate_header(path, &header, &dek, |block| {
-            block[SLOT0_ACTIVE] = SLOT_ACTIVE;
-            block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(&salt);
-            block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
-            block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
-        })?;
+        Self::rotate_header(
+            path,
+            &header,
+            &dek,
+            SlotUpdate::Password {
+                salt: &salt,
+                nonce: &nonce,
+                wrapped: &wrapped,
+            },
+        )?;
         Ok(())
     }
 
@@ -723,12 +772,16 @@ impl Envelope {
         let dek = Self::unlock_with_password(&header, password)?;
         let (salt, nonce, wrapped) = Self::rewrap_with(&dek, new_recovery_key)?;
 
-        Self::rotate_header(path, &header, &dek, |block| {
-            block[SLOT1_ACTIVE] = SLOT_ACTIVE;
-            block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(&salt);
-            block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
-            block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
-        })?;
+        Self::rotate_header(
+            path,
+            &header,
+            &dek,
+            SlotUpdate::Recovery {
+                salt: &salt,
+                nonce: &nonce,
+                wrapped: &wrapped,
+            },
+        )?;
         Ok(())
     }
 
@@ -760,14 +813,17 @@ impl Envelope {
         let dek = Self::unlock_with_password(&header, password)?;
         let (nonce, wrapped) = Self::wrap_dek(hw_kek, &dek)?;
 
-        Self::rotate_header(path, &header, &dek, |block| {
-            block[OFF_FLAGS] |= flags::HW_ACTIVE;
-            block[SLOT2_ACTIVE] = SLOT_ACTIVE;
-            block[SLOT2_PROVIDER] = provider;
-            block[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE].copy_from_slice(key_id);
-            block[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE].copy_from_slice(&nonce);
-            block[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(&wrapped);
-        })?;
+        Self::rotate_header(
+            path,
+            &header,
+            &dek,
+            SlotUpdate::BindHardware {
+                provider,
+                key_id,
+                nonce: &nonce,
+                wrapped: &wrapped,
+            },
+        )?;
         Ok(())
     }
 
@@ -781,10 +837,7 @@ impl Envelope {
         // DEK 要留下来：新一代块得靠它重新封 generation 绑定。
         let dek = Self::unlock_with_password(&header, password)?;
 
-        Self::rotate_header(path, &header, &dek, |block| {
-            block[OFF_FLAGS] &= !flags::HW_ACTIVE;
-            block[SLOT2_OFFSET..SLOT2_RESERVED_END].fill(0);
-        })?;
+        Self::rotate_header(path, &header, &dek, SlotUpdate::UnbindHardware)?;
         Ok(())
     }
 
@@ -838,11 +891,26 @@ impl Envelope {
     /// 回落到仍然有效的旧块。
     ///
     /// 返回写入的字节数（恒为 [`BLOCK_SIZE`]），便于测试直接度量写入量。
-    fn rotate_header(
+    /// A/B 双代提交：轮换协议的**唯一入口**。
+    ///
+    /// 协议自己拥有全部顺序：目标块选择 → generation 递增 → 填充归零 →
+    /// 应用更新 → 封 generation 绑定 → 封校验和 → 就地覆写 + `fsync`。
+    /// 调用方只描述**什么**变，不描述字节去哪或封存何时跑。
+    ///
+    /// # 为什么这是公开接口
+    ///
+    /// 「一次轮换只写一个块，与数据库体积无关」是本 crate 的招牌声明，而它原先
+    /// **无法通过任何公开接口测试** —— 就地覆写不改变文件长度，没有可观测的
+    /// 字节数，所以测试只能去调私有的 `rotate_header`。测试跨过 seam 去调私有
+    /// 函数，是「模块形状不对」的信号；给它一个真实接口，这条属性才能被守住。
+    ///
+    /// 常规调用应走 [`Self::change_password`] 等方法。本入口供协议级测试与
+    /// 未来新增的槽位操作使用。
+    pub fn rotate_header(
         path: &Path,
         header: &[u8],
         dek: &[u8; DEK_SIZE],
-        mutate: impl FnOnce(&mut [u8]),
+        update: SlotUpdate<'_>,
     ) -> Result<usize> {
         let active = resolve_active(header)?;
         let target_offset = inactive_block_offset(active.offset);
@@ -858,13 +926,58 @@ impl Envelope {
         // 填充区归零，避免上一代残留字节被悄悄带进新一代。
         next[SLOT2_RESERVED_END..CHECKSUM_OFFSET].fill(0);
 
-        mutate(&mut next);
+        Self::apply_update(&mut next, update);
         // generation 绑定必须在校验和之前封：校验和覆盖这个字段。
         seal_generation_binding(&mut next, dek)?;
         // 校验和必须最后算：它覆盖的是即将落盘的全部有效内容。
         seal_block(&mut next);
 
         Self::write_block_in_place(path, target_offset, &next)
+    }
+
+    /// 把 [`SlotUpdate`] 施加到目标块上。
+    ///
+    /// 私有：顺序由 [`Self::rotate_header`] 决定，调用方碰不到这一步。
+    fn apply_update(block: &mut [u8], update: SlotUpdate<'_>) {
+        match update {
+            SlotUpdate::Password {
+                salt,
+                nonce,
+                wrapped,
+            } => {
+                block[SLOT0_ACTIVE] = SLOT_ACTIVE;
+                block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE].copy_from_slice(salt);
+                block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE].copy_from_slice(nonce);
+                block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(wrapped);
+            }
+            SlotUpdate::Recovery {
+                salt,
+                nonce,
+                wrapped,
+            } => {
+                block[SLOT1_ACTIVE] = SLOT_ACTIVE;
+                block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE].copy_from_slice(salt);
+                block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE].copy_from_slice(nonce);
+                block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(wrapped);
+            }
+            SlotUpdate::BindHardware {
+                provider,
+                key_id,
+                nonce,
+                wrapped,
+            } => {
+                block[OFF_FLAGS] |= flags::HW_ACTIVE;
+                block[SLOT2_ACTIVE] = SLOT_ACTIVE;
+                block[SLOT2_PROVIDER] = provider;
+                block[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE].copy_from_slice(key_id);
+                block[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE].copy_from_slice(nonce);
+                block[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE].copy_from_slice(wrapped);
+            }
+            SlotUpdate::UnbindHardware => {
+                block[OFF_FLAGS] &= !flags::HW_ACTIVE;
+                block[SLOT2_OFFSET..SLOT2_RESERVED_END].fill(0);
+            }
+        }
     }
 
     /// 就地覆写单个代块并 `fsync`。不创建临时文件，不做 rename，不触碰数据区。
@@ -1278,9 +1391,22 @@ mod tests {
         let mut written = Vec::new();
         for path in [&small, &large] {
             let header = Envelope::read_header(path).unwrap();
-            // rotate_header 现在要用 DEK 重新封 generation 绑定。
+            // rotate_header 要用 DEK 重新封 generation 绑定。
             let dek = Envelope::unlock_with_password(&header, "pw").unwrap();
-            let bytes = Envelope::rotate_header(path, &header, &dek, |_| {}).unwrap();
+            // 本测试只度量写入量，所以更新内容本身无关紧要 —— 用一个
+            // 全零的 Slot 0 更新即可。它现在走的是**公开**接口：这条招牌属性
+            // 原先只能靠调私有函数来守，因为就地覆写不改变文件长度。
+            let bytes = Envelope::rotate_header(
+                path,
+                &header,
+                &dek,
+                SlotUpdate::Password {
+                    salt: &[0u8; SALT_SIZE],
+                    nonce: &[0u8; NONCE_SIZE],
+                    wrapped: &[0u8; DEK_SIZE + TAG_SIZE],
+                },
+            )
+            .unwrap();
             written.push(bytes);
         }
 
