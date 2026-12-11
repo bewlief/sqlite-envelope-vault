@@ -84,6 +84,7 @@ breaking change，需单独排期。
 cargo fmt --check                                      clean
 cargo clippy --all-targets -- -D warnings               0 errors（回退配置）
 cargo clippy --all-targets --all-features -D warnings   0 errors（原生配置）
+cargo doc --no-deps                                     0 warnings（断链检查）
 cargo test                                              137 passed / 0 failed
 cargo test --all-features                               137 passed / 0 failed
 cargo run --bin sqlite-envelope-vault                   8 步端到端演示通过（exit 0）
@@ -95,6 +96,39 @@ cargo run --bin sqlite-envelope-vault                   8 步端到端演示通�
 > 此前这里记的是「63 lib + 13 集成」，那是安全加固与 sev CLI 重构之前的数字。
 > `--all-features` 此前**既红又没人跑**：5 处 clippy 错误 + 1 条测试失败，
 > 两者都已修，见第七节。
+
+### 为什么 `cargo doc` 也在门禁里
+
+2026-12-11 加入。**它不是可省略的冗余项，删掉会让一类问题重新积累。**
+
+加它的原因是当场发现了两处 `rustdoc::broken_intra_doc_links`，而它们
+**此前一直存在、一直没人发现** —— 因为门禁里从来没有这一项。两处都已修：
+
+| 位置 | 成因 | 修法 |
+|---|---|---|
+| `src/envelope.rs` `validate_block` 文档 | 写了 `Self::resolve_block`，但 `validate_block` 是 `impl Envelope` **之外**的自由函数，文档注释里没有 `Self` 可绑定。**不是私有性问题** —— `resolve_block` 是 `pub` | 改用全路径 `Envelope::resolve_block` |
+| `src/hardware/mod.rs` 平台支持表 | `WinKeychainProvider` 位于 `#[cfg(target_os = "windows")]` 之后，非 Windows 平台生成文档时该类型不存在 | 降级为纯代码文本，并注明**不要修回链接** |
+
+第二处是 **cfg 伪影**：rustdoc 看不见 `#[cfg]` 的另一侧。同一类伪影此前也
+制造过 clippy 的假死代码报告（clippy 同样看不见 cfg 的另一侧），那边的正解是
+cfg 门控字段而非 `#[allow]` 抑制 —— 这里同理，**不要**用 `#[allow]` 压掉警告。
+
+`cargo doc` 很便宜（增量构建秒级），而它能挡住的是「文档链接静默腐烂」这类
+只有真正生成文档时才暴露的问题。
+
+**`clippy -D warnings` 不覆盖它，这一点有本轮的对照证据，不是推断**：在修掉
+上面两处断链**之前**的那棵树上，同一时刻跑出
+
+```
+cargo clippy --all-targets -- -D warnings               0 errors
+cargo clippy --all-targets --all-features -D warnings   0 errors
+cargo doc --no-deps                                      2 warnings
+```
+
+clippy 全绿而 `cargo doc` 报 2 条 —— 同一棵树，同时刻。原因是
+`broken_intra_doc_links` 属 **rustdoc lint**，不在 clippy 的检查范围内，
+所以 `-D warnings` 对它无效。这也解释了这两处断链为什么能一直留着：
+门禁里的每一项都是绿的，没有任何一项会去看文档链接。
 
 ## 六、未能执行的检查（明确标注原因）
 

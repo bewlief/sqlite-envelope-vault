@@ -21,9 +21,18 @@
 cargo fmt --check                                     clean
 cargo clippy --all-targets -- -D warnings             0 errors  （回退配置）
 cargo clippy --all-targets --all-features -D warnings 0 errors  （原生配置）
+cargo doc --no-deps                                   0 warnings（断链检查）
 cargo test                                            137 passed / 0 failed
 cargo test --all-features                             137 passed / 0 failed
 ```
+
+> **`cargo doc --no-deps` 是 2026-12-11 新加入门禁的一项，不要当冗余项删掉。**
+> 加它时当场发现两处既有的 `broken_intra_doc_links`（`envelope.rs` 的
+> `Self::resolve_block` 作用域错误、`hardware/mod.rs` 的 cfg 伪影），两处已修，
+> 但**它们此前一直没人发现，原因就是这个检查不在门禁里**。
+>
+> `clippy -D warnings` **不覆盖**这一项：`broken_intra_doc_links` 是 rustdoc
+> lint，不在 clippy 的检查范围内。详见 VERIFICATION.md 第五节。
 
 **两种 feature 配置的门禁现在全绿。** 这在 2026-12-11 之前不是：
 `--all-features` 当时既有 5 处 clippy 错误（已修，见「首要事项」），
