@@ -471,22 +471,70 @@ mod tests {
         RecoveryKey::validate_bip39_24_words(&padded).expect("多余空白必须通过");
     }
 
+    /// 改一个词必须被校验和拒绝。
+    ///
+    /// # 为什么不用随机短语
+    ///
+    /// 原版本每次用 `generate_bip39_24_words()` 生成**随机**短语，再改第 5 个词，
+    /// 然后断言被拒。那是**不确定的**：24 词 BIP-39 的校验和是 8 位，
+    /// 改第 5 个词改动 11 个熵位，改完后 `sha256(entropy)[0]` 碰巧仍与
+    /// 那个未被改动的校验和字节吻合的概率约 1/256 ≈ 0.39%。
+    /// **实测失败率 2/600 = 0.33%**，与理论吻合 —— 约每 300 次运行红 1 次，
+    /// 而且红的时候看起来像真缺陷。
+    ///
+    /// # 修法
+    ///
+    /// 用**固定熵**经私有的 `entropy_to_indices` + `indices_to_words` 构造短语
+    /// （同模块测试可以直接调私有函数，`:433-434` 的官方向量测试就是这么做的，
+    /// 所以**不需要动公开 API**）。固定输入 → 固定结果 → 测试确定。
+    ///
+    /// # 为什么断言是「绝大多数被拒」而不是「全部被拒」
+    ///
+    /// 因为**「全部被拒」是错的期望**。校验和只有 8 位，单词损坏有约 1/256
+    /// 的概率碰巧仍然吻合 —— 那是 8 位校验和的**固有性质**，不是缺陷。
+    /// 实测 64 个固定种子里恰好 1 个存活（种子 4）。
+    ///
+    /// 理论期望 64 × 255/256 ≈ 63.75，下界取 60 留足余量。
+    /// 若校验和逻辑真的坏了（全部放行），被拒数会是 0，这条会红。
+    /// 存活种子会列在失败消息里，便于诊断。
     #[test]
     fn english_rejects_one_wrong_word() {
-        let phrase = RecoveryKey::generate_bip39_24_words();
-        let mut mutated: Vec<String> = phrase.split(' ').map(String::from).collect();
+        const SEED_COUNT: u16 = 64;
+        const MIN_REJECTED: u16 = 60;
 
-        // 换成词表里的另一个合法词——词表校验能过，但校验和必须拦下。
-        let original = mutated[5].clone();
-        mutated[5] = if original == ENGLISH_WORDS[0] {
-            ENGLISH_WORDS[1].to_string()
-        } else {
-            ENGLISH_WORDS[0].to_string()
-        };
+        let mut rejected = 0u16;
+        let mut survivors: Vec<u16> = Vec::new();
+
+        for seed in 0..SEED_COUNT {
+            let entropy = [seed as u8; ENTROPY_BYTES];
+
+            // 先证明构造出来的短语本身合法 —— 否则「被拒」可能只是因为
+            // 短语根本不合法，测试就成了空洞的。
+            let indices = RecoveryKey::entropy_to_indices(&entropy);
+            let phrase = RecoveryKey::indices_to_words(&indices, &ENGLISH_WORDS);
+            RecoveryKey::validate_bip39_24_words(&phrase)
+                .unwrap_or_else(|e| panic!("固定熵种子 {seed} 构造出的短语必须合法: {e}"));
+
+            // 换成词表里的另一个合法词 —— 词表校验能过，但校验和必须拦下。
+            let mut mutated: Vec<String> = phrase.split(' ').map(String::from).collect();
+            let original = mutated[5].clone();
+            mutated[5] = if original == ENGLISH_WORDS[0] {
+                ENGLISH_WORDS[1].to_string()
+            } else {
+                ENGLISH_WORDS[0].to_string()
+            };
+
+            if RecoveryKey::validate_bip39_24_words(&mutated.join(" ")).is_err() {
+                rejected += 1;
+            } else {
+                survivors.push(seed);
+            }
+        }
 
         assert!(
-            RecoveryKey::validate_bip39_24_words(&mutated.join(" ")).is_err(),
-            "改一个词必须被校验和拒绝"
+            rejected >= MIN_REJECTED,
+            "单词损坏必须被校验和拒绝：{SEED_COUNT} 个固定种子里只有 {rejected} 个被拒\
+             （下界 {MIN_REJECTED}）。存活的种子: {survivors:?}"
         );
     }
 

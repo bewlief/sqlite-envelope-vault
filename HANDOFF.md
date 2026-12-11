@@ -22,12 +22,12 @@ cargo fmt --check                                     clean
 cargo clippy --all-targets -- -D warnings             0 errors  （回退配置）
 cargo clippy --all-targets --all-features -D warnings 0 errors  （原生配置）
 cargo test                                            137 passed / 0 failed
-cargo test --all-features                             136 passed / 1 failed
+cargo test --all-features                             137 passed / 0 failed
 ```
 
-`--all-features` 那 1 条失败是**不确定测试**
-`recovery::tests::english_rejects_one_wrong_word`，实测失败率 0.33%（见缺口 1b），
-**不是钥匙串相关**。`hardware::mac_keychain` 的 6 条在该配置下全过。
+**两种 feature 配置的门禁现在全绿。** 这在 2026-12-11 之前不是：
+`--all-features` 当时既有 5 处 clippy 错误（已修，见「首要事项」），
+又有 1 条测试失败（已修，见缺口 1 与 1b）。
 
 分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe + 6 sev CLI 基线
 + 18 sev CLI 契约 + 16 sev CLI 输出 + 13 vault_tests。
@@ -311,7 +311,7 @@ mock 后端下那行是 no-op，两种配置都安全。
 > clippy 那 5 处是**另一回事**：已修，且已查实是 cfg 假阳性而非 bug。
 > 见上面「首要事项」。本文档此前把两者混为一谈。
 
-### 1b. `recovery::tests::english_rejects_one_wrong_word` 是不确定测试（2026-12-11 发现）
+### 1b. ~~`recovery::tests::english_rejects_one_wrong_word` 是不确定测试~~ —— 已修（2026-12-11）
 
 **实测失败率 2/600 = 0.33%**（把该条单独跑 600 次采样）。
 与理论预测吻合：24 词 BIP-39 的校验和是 8 位，改第 5 个词改动 11 个熵位，
@@ -324,9 +324,18 @@ mock 后端下那行是 no-op，两种配置都安全。
 **这是既有缺陷，不是本次改动造成的** —— 它在 `recovery.rs`，
 与钥匙串、CLI 重构都无关；只是恰好在跑 `--all-features` 时触发了。
 
-**未修**：修它要动 `recovery.rs` 的测试，属新的范围。
-修法方向是把「随机短语」换成确定性的输入（固定测试向量，或从固定熵构造短语），
-但**怎么构造既确定、又不往源码里塞一个看起来像真救灾码的常量**，需要先想清楚。
+**修法**：改用**固定熵**经私有的 `entropy_to_indices` + `indices_to_words`
+构造短语。同模块测试可以直接调私有函数（`:433-434` 的官方向量测试就是这么做的），
+所以**没有动公开 API**，也没有往源码里塞一个看起来像真救灾码的常量。
+
+**过程中推翻了自己一版设计，值得记下**：最初写成「8 个固定种子必须全部被拒」，
+结果**种子 4 存活**，测试红了。于是普查 64 个种子，确认**恰好 1 个存活**。
+那说明「全部被拒」是**错的期望** —— 8 位校验和本来就有约 1/256 的概率
+漏掉单词损坏，那是固有性质，不是缺陷。最终断言改成
+「64 个种子里至少 60 个被拒」（理论期望 64 × 255/256 ≈ 63.75），
+存活种子会列在失败消息里便于诊断。
+
+**验证**：单独跑 **400 次，0 失败**（修前是 600 次 2 失败）。
 
 ### 2. 口令的 argv 泄漏未根治
 
