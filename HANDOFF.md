@@ -4,6 +4,12 @@
 > 历史决策记录在 `git log` 的 commit message、`VERIFICATION.md`
 > 与 `docs/decisions/` 中。
 
+> **安全加固工作请看地图**：[数据文件安全加固](docs/wayfinder/security-hardening.md)。
+> 该地图（2026-12-10 建立）定义了威胁模型、已查实的事实基础、范围外清单，
+> 以及 7 张决策票及其阻塞关系。本文档第三节的「已知缺口」中，
+> 属于威胁模型 A/C 的部分已进地图；其余部分（keychain 特性、跨进程锁、
+> BIP-39 互通等）在地图的 Out of scope 里有明确交代与理由。
+
 ## ⚠️ 首要事项：工作区有未提交改动
 
 上一个提交是 `ff25d01`。当前未提交：
