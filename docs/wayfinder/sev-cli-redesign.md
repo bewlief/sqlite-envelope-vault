@@ -72,9 +72,13 @@ wayfinder 默认只产出决策。本 effort 显式授权：票可以携带执�
 | [sev-01 参数契约](tickets/sev-01-cli-parameter-contract.md) | grilling | — | ✅ closed |
 | [sev-02 披露边界](tickets/sev-02-disclosure-boundary.md) | grilling | — | ✅ closed |
 | [sev-03 输出 schema](tickets/sev-03-output-format-schema.md) | grilling | sev-01 ✅ | ✅ closed |
-| [sev-04 CLI 测试面](tickets/sev-04-cli-test-surface.md) | task | sev-01 ✅, sev-03 ✅ | 🔓 **frontier** |
+| [sev-04 CLI 测试面](tickets/sev-04-cli-test-surface.md) | task | sev-01 ✅, sev-03 ✅ | ✅ closed |
 
-**三张 grilling 票全部关闭。frontier = sev-04**（`task` 类型，等实现落地后才能清点测试面）。
+**四张票全部关闭，frontier 清空。** 按 Destination 的完成判据，本地图的**决策工作已完成**，
+可以进入实现（Notes §1 授权本 effort 携带执行）。
+
+sev-04 还反过来补正了 sev-01：它实读代码后发现参数契约有两处不完整
+（Prompt 路径冲突、三个漏记的 flag），已作为 **Amendment 决定 8、9** 补回 sev-01。
 
 ### 5. 操作约束
 
@@ -92,6 +96,9 @@ wayfinder 默认只产出决策。本 effort 显式授权：票可以携带执�
   互斥；`--sql` 是唯一的破坏性变更（裸值改当语句，不保留 `--sql-file`）；
   `@` 仅在首字符生效、相对 cwd、读不到就报错；**`create` 的 DDL 失败会删掉刚建的文件**；
   `-action` 精确匹配、大小写不敏感。
+  **Amendment（由 sev-04 触发）**：决定 8 **删除 `PasswordSource::Prompt` 路径**
+  —— 核实发现它无回显抑制，TTY 下口令会显示在屏幕上；决定 9 保留漏记的
+  `--pass` / `--recovery-stdin`，但 **`--help` 退出码从 1 改为 0**。
 - [sev-02 披露边界](tickets/sev-02-disclosure-boundary.md)：
   口令**任何形式都不出现**（长度与来源除外，哈希明确禁止）；DEK 走 stderr 且
   **`--debug` 只给指纹**，完整 DEK 仍需 `-reveal-keys` —— **这条推翻了用户先前的口头决定**；
@@ -105,6 +112,14 @@ wayfinder 默认只产出决策。本 effort 显式授权：票可以携带执�
   **修掉手工 `split(';')` 改用逐条 `prepare`**。
   ⚠️ 成票时未发现的事实：`query` **现在根本不能返回行**（`execute_batch` 丢弃结果），
   且依赖树里没有任何 JSON/CSV 库 —— 重构比「加几个 flag」大。
+- [sev-04 CLI 测试面](tickets/sev-04-cli-test-surface.md)：
+  **33 条新增用例**分六组，每条注明守的失效模式；旧 6 个用例**全部保留、无一变红**
+  （它们只用的三个 flag 都被保留），但两条绑在中文文案上、标记为脆弱。
+  输出格式细节**下沉到库层**单测，CLI 只留 3 条端到端冒烟。
+  **流式写明确不测** —— 通过 CLI 接口无法在不写脆弱断言的前提下验证。
+  三条用例今天必然红（`query` 不能返回行、`--debug` 不存在、DEK 在 stdout），
+  正是 TDD 门禁要的 RED。
+  **它反过来补正了 sev-01**：实读代码后发现参数契约两处不完整，已作为 Amendment 决定 8、9 补回。
 
 ## Not yet specified
 

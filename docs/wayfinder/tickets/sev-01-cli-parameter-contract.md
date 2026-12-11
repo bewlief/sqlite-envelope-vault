@@ -30,7 +30,7 @@ parent: [sev-cli-redesign](../sev-cli-redesign.md)
 | `-password-stdin` | 可选 | 可选 | 可选 | 安全路径；与 `-password=` 互斥 |
 | `-sql=` | — | DDL 来源 | 必填 | `@file` 读文件，否则当语句 |
 | `-recovery=` | — | 可选 | — | 不给则自动生成并打印 |
-| `-output=` | 待定 | **待定** | 待定 | 哪些 action 支持尚未定 |
+| `-output=` | ~~待定~~ | ~~待定~~ | ~~待定~~ | **已决，见下方 Resolution 的最终参数表**：只有 `query` 支持 |
 | `--debug` | 可选 | 可选 | 可选 | |
 
 **2. 缺参数的报错行为。** 现在缺 `--action` 报 `EXIT_USAGE=1` 并打印 usage。
@@ -120,3 +120,49 @@ parent: [sev-cli-redesign](../sev-cli-redesign.md)
 `tests/sev_cli.rs` 现有 6 个用例**没有一个**用到被删除的 flag，所以决定 4 不会让它们红。
 但决定 1（`-output` 在 `check`/`create` 上被拒）、决定 3（互斥）、决定 6（DDL 失败回滚）
 都是**全新行为**，现有测试零覆盖。清点交给 [sev-04](sev-04-cli-test-surface.md)。
+
+## Amendment（2026-12-11，由 [sev-04](sev-04-cli-test-surface.md) 的发现触发）
+
+本票首次关闭时**契约不完整**。sev-04 实读 `src/bin/sev.rs` 后发现两处缺口，
+用户答复「全部按建议」，补正如下。
+
+### 决定 8 —— 删除 Prompt 路径，缺口令一律 `EXIT_USAGE`
+
+`sev.rs:246` 原是 `password.unwrap_or(PasswordSource::Prompt)`：不给口令会提示输入。
+这与决定「每个 action 都必填 `-password`」+「缺参数 → `EXIT_USAGE`」冲突。
+
+**删除 `PasswordSource::Prompt` 变体及其分支（`sev.rs:279-283`）。**
+
+理由：
+
+1. **该路径把口令显示在屏幕上。** `:279-283` 是 `eprint!("口令: ")` 之后直接
+   `read_stdin_line()`，**没有回显抑制** —— stdin 是 TTY 时每个字符都会显示。
+   这与 [sev-02](sev-02-disclosure-boundary.md) 整张票的披露纪律直接矛盾。
+2. `-password-stdin` 已经是 sanctioned 的安全路径，不需要 Prompt 兜底。
+3. 「必填」是比「三种来源之一，否则提示」简单得多的契约。
+4. 删掉之后「缺口令」的报错是**确定性的、可测的** ——
+   sev-04 的用例 1（`missing_password_is_rejected`）才能落地。
+
+**代价（须记住）**：`sev --action=check --file=x.db` 不再提示输入，直接报错。
+这是真实的功能损失，但那条路径本来就不安全（无回显抑制）。
+根治方案是引入 `rpassword` 做 no-echo TTY 读取，已列入地图的 **Out of scope**。
+
+### 决定 9 —— 三个漏记的 flag 全部保留，但 `--help` 退出码改为 0
+
+| flag | 位置 | 处置 |
+|---|---|---|
+| `--pass` | `sev.rs:221` | **保留**，`-password=` 的别名。零成本，与保留 `--file` 同理 |
+| `--recovery-stdin` | `sev.rs:224` | **保留**。有与 `-password-stdin` 相同的安全理由 |
+| `--help` / `-h` | `sev.rs:227` | **保留**，但**退出码从 `EXIT_USAGE=1` 改为 0** |
+
+`--help` 现在的实现是 `return Err(String::new())`，靠上层把空错误当 usage 打印，
+因此走错误路径、退出 1。GNU 惯例是 `--help` 退出 **0**。
+
+### 对参数表的修正
+
+原表漏了这三行，补入后的完整表见上方「最终参数表」加上：
+
+- `-pass=` —— `-password=` 的别名，必填性同 `-password=`
+- `-recovery-stdin` —— `-recovery=` 的 stdin 变体，仅 `create`，与 `-recovery=` 互斥
+  （同决定 3 的理由：静默选一个会让脚本以为走安全路径）
+- `-help` / `-h` —— 任意 action 可用，退出 **0**，忽略其他参数

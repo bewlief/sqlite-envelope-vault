@@ -25,7 +25,9 @@ parent: [sev-cli-redesign](../sev-cli-redesign.md)
 **1. 哪些 action 支持 `-output`。**
 
 - `query` —— 表格数据，**支持**
-- `check` —— 诊断报告。人类读的报告写成 csv 意义不明；但写成 json 便于脚本消费。**待定**
+- `check` —— 诊断报告。人类读的报告写成 csv 意义不明；但写成 json 便于脚本消费。
+  ~~待定~~ **已决**：[sev-01 决定 1](sev-01-cli-parameter-contract.md) 定了
+  **只有 `query` 支持 `-output`**，`check` 与 `create` 给了就报错。
 - `create` —— 救灾码。**推荐不支持**（见披露边界票）
 
 **2. CSV 的列与表头。**
