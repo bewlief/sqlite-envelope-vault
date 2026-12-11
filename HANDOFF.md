@@ -15,19 +15,106 @@
 工作区干净。**本仓库未配置任何远端**（`git remote -v` 为空，`.git/config`
 只有 `core.*` 六行），所以「推送」需要先 `git remote add`。
 
-质量门禁（2026-12-11 实际运行）：
+质量门禁（2026-12-11 `sev` CLI 重构后实际运行）：
 
 ```
 cargo fmt --check                             clean
 cargo clippy --all-targets -- -D warnings     0 errors, 0 warnings
-cargo test                                    103 passed / 0 failed
+cargo test                                    137 passed / 0 failed
 ```
 
-分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe + 6 sev CLI
-+ 13 vault_tests。
+分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe + 6 sev CLI 基线
++ 18 sev CLI 契约 + 16 sev CLI 输出 + 13 vault_tests。
 
-**未执行**：`--all-features`（`src/hardware/mac_keychain.rs` 有 5 处既有
-`needless_return`，属既有问题）、`cargo miri`、`cargo fuzz`。
+**未执行**：`cargo miri`、`cargo fuzz`。
+
+**`--all-features` 仍然红，且是既有问题。** `src/hardware/mac_keychain.rs`
+报 5 处：3 处 `needless_return` + 2 处死代码（`fallback_store` 字段、
+`lock_error` 函数）。本文档此前把它笼统记成「5 处 `needless_return`」，不准确。
+
+**已查实那 2 处死代码不是 bug**：它们只在
+`#[cfg(not(all(target_os = "macos", feature = "keychain")))]` 分支里被使用
+（`get_or_create_key` / `get_key` / `delete_key` 的非原生路径）。
+在 `--all-features` + macOS 这个组合下那些分支被编译掉，而 clippy 看不见
+另一个 cfg 分支，于是报死代码。**是 cfg 的假阳性。**
+
+未修，理由：属平台 cfg 代码、与 CLI 重构无关；且修法只有两条 ——
+`#[allow(dead_code)]` 抑制，或给字段与函数加同样的 cfg（更啰嗦但非抑制）。
+两者都该单独决定，不该顺手做。已实测确认是既有问题：把 CLI 重构的全部改动
+`git stash` 掉之后，基线上 `--all-features` 报同样的错。
+
+## `sev` CLI 重构：破坏性变更与迁移（2026-12-11）
+
+地图：[sev CLI 重构](docs/wayfinder/sev-cli-redesign.md)。四张票全部关闭，
+执行已完成（RED 提交 `2a20041`，GREEN 提交 `1e33823`）。
+
+### 三处破坏性变更
+
+**1. `--sql` 的语义变了 —— 最容易被踩到的一处**
+
+| 写法 | 旧行为 | 新行为 |
+|---|---|---|
+| `--sql=schema.sql` | 读该文件 | **把 `schema.sql` 当 SQL 语句执行** → 报错 |
+| `--sql=@schema.sql` | 不支持 | 读该文件 |
+| `--sql="SELECT 1"` | 当文件路径 → 报错 | 执行该语句 |
+
+迁移：把 `--sql=<文件>` 改成 `--sql=@<文件>`。
+
+**失败是响亮的**（报错，不是静默产出错结果），所以老脚本会立刻暴露，
+不会悄悄跑错。
+
+**2. `ddl` action 被删除**
+
+`--action=ddl` 现在报「未知 action」。它的意图没有丢失：
+
+```
+sev -action=query -db=x.db -password=... -sql="SELECT sql FROM sqlite_master"
+```
+
+而且比原实现更可用 —— 原实现只能打印，现在能配合 `-output` 存盘。
+`show` action 从未存在过（用户提过，已取消）。
+
+**3. 不再提示输入口令**
+
+见上面「已知缺口 2」。缺口令现在直接报用法错（`EXIT_USAGE=1`）。
+
+### 新增的能力
+
+- **`-output=<结果.csv|.json>`** —— 只有 `query` 支持（`check`/`create`
+  给了就报错，不静默忽略）。格式由扩展名决定。CSV 走 RFC 4180；
+  JSON 是裸数组，不带 `row_count`。**流式写**，不全量物化结果集。
+- **`--debug`** —— 打印三层诊断细节与 DEK **指纹**（SHA-256 前 8 字节）。
+- **`create` 支持 `-sql`** —— 执行建库语句，**任一条失败会删掉刚创建的文件**，
+  不留一个没有 schema 的库。
+- **`-help` 退出 0**（旧版退出 1）。
+- **`-action` 精确匹配、大小写不敏感**，未知值会列出合法值。
+
+### 披露边界的变化（安全相关）
+
+- **完整 DEK 从 stdout 移到 stderr。** 旧版 `--reveal-keys` 把 DEK 打到
+  stdout，于是 `--reveal-keys > result.csv` 会把密钥材料写进数据文件 ——
+  这是最难发现的泄漏，因为用户以为存的是查询结果。
+- **`--debug` 只给 DEK 指纹，不给完整值。** 完整 DEK 仍需 `-reveal-keys`。
+  理由：`--debug` 是人会随手开的 flag，把完整密钥折进去等于让它变成
+  密钥落盘通道，`-reveal-keys` 这个显式命名的危险 flag 反而失去意义。
+- **口令的任何形式都不输出**，只允许长度与来源。**哈希明确禁止** ——
+  哈希本身会变成离线爆破目标。
+
+### 两个新依赖
+
+`serde_json 1.0.157` 与 `csv 1.4.0` 是**正式依赖**（不是 optional feature），
+因为 `-output` 是核心交付物。**代价：它们进发布产物的依赖树**，
+与 dev-dependencies 里的 `proptest` 不同。手写转义被否决：JSON/CSV 的
+转义写错是**静默数据损坏**，不是编译错误。
+
+引入 `serde_json` 会把 `serde` 从 1.0.102 抬到 1.0.230（传递依赖，被新版本要求）。
+
+### 一条已知的覆盖缺口
+
+**流式写没有测试。** 通过 CLI 接口无法在不写脆弱断言的前提下验证
+「逐行而非全量缓冲」（要么观测进程 RSS，那是性能断言混进正确性测试；
+要么读 FIFO，脆）。**实现若改成全量物化，测试不会报警。**
+理由记在 `src/bin/sev/output.rs` 的 `emit_rows` 文档里。
 
 ## 架构评审：三个 Strong 候选的结果（2026-12-11）
 
@@ -175,6 +262,16 @@ A/B 双代设计下新建库必然有一个全零块（实测块 1 为 2048 字�
 `--password-stdin` 是安全路径。彻底解决需 no-echo TTY 读取，
 要引入 `rpassword` 依赖——**未获授权，未添加**。
 
+**2026-12-11 部分进展**：曾存在的第三条路径「都不给则终端提示输入」
+（`PasswordSource::Prompt`）**已删除**。删除的理由不是它没用，而是它
+**没有回显抑制** —— `eprint!("口令: ")` 之后直接 `read_line`，
+TTY 下每个字符都会显示在屏幕上。一条把口令显示在屏幕上的路径，
+与本项目整体的披露纪律矛盾。
+
+代价：`sev -action=check -db=x.db` 不再提示输入，直接报用法错。
+根治方案仍是 `rpassword`，见 [sev CLI 重构地图](docs/wayfinder/sev-cli-redesign.md)
+的 Out of scope。
+
 ### 3. 无跨进程锁
 
 两个进程同时改密会交错写块。
@@ -194,9 +291,19 @@ A/B 双代设计下新建库必然有一个全零块（实测块 1 为 2048 字�
 
 复现：`tests/security_probe.rs` 的 `s1`/`s2`/`s3`/`s7`/`s8`。
 
-### 4. SQL 按分号切分是简化实现
+### 4. ~~SQL 按分号切分是简化实现~~ —— 已修（2026-12-11）
 
-不处理字符串字面量与注释中的分号。已在代码注释标明。
+原缺口：`action_query` 手工 `split(';')`，不处理字符串字面量与注释中的分号，
+于是 `INSERT INTO t VALUES('a;b')` 会被切成两条。代码注释自己承认了这一点。
+
+现已由 `split_statements` 取代：跟踪单引号串、双引号标识符、`--` 行注释、
+`/* */` 块注释四种定界状态。
+
+**它仍不是完整的 SQL 词法分析器** —— 块注释不嵌套（SQLite 本身也不嵌套），
+`[]` 括号标识符里的分号不处理。这两条不足写在函数文档里，不是遗漏。
+
+守卫测试：`tests/sev_cli_contract.rs` 的
+`query_handles_semicolon_inside_string_literal`。
 
 ### 5. 救灾码与 BIP-39 协议不互通
 
@@ -218,8 +325,12 @@ A/B 双代设计下新建库必然有一个全零块（实测块 1 为 2048 字�
 |---|---|
 | `cargo miri` | stable 工具链在 aarch64-apple-darwin 上无此组件 |
 | `cargo fuzz` | 需 nightly + 新依赖 |
-| `proptest` | 需新依赖 |
+| `cargo clippy --all-features` | **跑了，但红** —— 5 处既有问题，见上面的「首要事项」。已查实是 cfg 假阳性，非 bug |
 | Argon2id / XChaCha20 官方向量 | 未接入（价值有限：主要验证的是已有审计的第三方 crate） |
+
+> `proptest` 曾列在这里，理由写「需新依赖」。**那已陈旧**：它早就是
+> dev-dependency，`tests/property_boundary.rs` 的 3 个属性测试一直在跑。
+> 2026-12-11 移除该行。
 
 ## 四、环境注意事项
 
