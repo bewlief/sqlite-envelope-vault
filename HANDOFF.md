@@ -22,8 +22,12 @@ cargo fmt --check                                     clean
 cargo clippy --all-targets -- -D warnings             0 errors  （回退配置）
 cargo clippy --all-targets --all-features -D warnings 0 errors  （原生配置）
 cargo test                                            137 passed / 0 failed
-cargo test --all-features                             136 passed / 1 failed  ← 既有
+cargo test --all-features                             136 passed / 1 failed
 ```
+
+`--all-features` 那 1 条失败是**不确定测试**
+`recovery::tests::english_rejects_one_wrong_word`，实测失败率 0.33%（见缺口 1b），
+**不是钥匙串相关**。`hardware::mac_keychain` 的 6 条在该配置下全过。
 
 分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe + 6 sev CLI 基线
 + 18 sev CLI 契约 + 16 sev CLI 输出 + 13 vault_tests。
@@ -269,7 +273,7 @@ A/B 双代设计下新建库必然有一个全零块（实测块 1 为 2048 字�
 
 ## 三、已知缺口（按优先级）
 
-### 1. ~~`--features keychain` 不可用~~ —— 依赖根因已修（2026-12-11），待一次实测确认
+### 1. ~~`--features keychain` 不可用~~ —— 已修并实测确认（2026-12-11）
 
 **根因已查实到源码行。** `keyring` 的 `apple-native` 特性没启用，
 而 `keyring-3.6.3/src/lib.rs:279-280` 写着：
@@ -292,22 +296,37 @@ set 写进的那个 mock 实例当场被丢弃，下一次 get 面对的是全�
 `security-framework` 的（macos 用 v3、ios 用 v2），
 所以这样不会在 Linux 上拉一个编不过来的 crate。
 
-**已验证的部分**：
+**已验证（用户授权后实跑 `cargo test --all-features`）**：
 
 - `cargo tree --all-features -e features` 显示 `keyring feature "apple-native"` 已启用
 - `security-framework v3.7.0` 已进依赖树
+- **`get_or_create_is_idempotent` 通过**，6 条 `hardware::mac_keychain` 测试全过
+- 没有弹出系统授权框阻塞
 - 两种配置的 clippy（`--all-targets`，含测试目标）都 exit 0
 - 默认 feature 全量测试 **137 passed / 0 failed**，无回归
 
-**未验证的部分 —— 需要授权**：`get_or_create_is_idempotent` 是否真的变绿。
-跑它需要**向登录钥匙串写入真实条目**，并可能弹出系统授权框。
-那是修改用户的外部系统，未获明确授权前不跑。
-
-已给该测试加了 `delete_key` 清理，所以真后端下不会在钥匙串里累积条目；
+该测试已加 `delete_key` 清理，所以真后端下不会在登录钥匙串里累积条目；
 mock 后端下那行是 no-op，两种配置都安全。
 
 > clippy 那 5 处是**另一回事**：已修，且已查实是 cfg 假阳性而非 bug。
 > 见上面「首要事项」。本文档此前把两者混为一谈。
+
+### 1b. `recovery::tests::english_rejects_one_wrong_word` 是不确定测试（2026-12-11 发现）
+
+**实测失败率 2/600 = 0.33%**（把该条单独跑 600 次采样）。
+与理论预测吻合：24 词 BIP-39 的校验和是 8 位，改第 5 个词改动 11 个熵位，
+改完后 SHA-256 前 8 位碰巧仍吻合的概率约 1/256 ≈ 0.39%。
+
+**成因**：测试每次用 `generate_bip39_24_words()` 生成**随机**短语，
+再把第 5 个词换成 `ENGLISH_WORDS[0]`。绝大多数情况下校验和会拦下（测试过），
+但约 0.33% 的随机短语会让改完的校验和碰巧仍然有效（测试红）。
+
+**这是既有缺陷，不是本次改动造成的** —— 它在 `recovery.rs`，
+与钥匙串、CLI 重构都无关；只是恰好在跑 `--all-features` 时触发了。
+
+**未修**：修它要动 `recovery.rs` 的测试，属新的范围。
+修法方向是把「随机短语」换成确定性的输入（固定测试向量，或从固定熵构造短语），
+但**怎么构造既确定、又不往源码里塞一个看起来像真救灾码的常量**，需要先想清楚。
 
 ### 2. 口令的 argv 泄漏未根治
 
