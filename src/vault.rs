@@ -26,6 +26,26 @@ use crate::vfs::{ensure_vfs_registered, KeyStore, VFS_NAME};
 /// 安全 PRAGMA 使用的页大小，与 [`LOGICAL_PAGE_SIZE`] 一致。
 const PRAGMA_PAGE_SIZE: u64 = LOGICAL_PAGE_SIZE;
 
+/// 建库时写入的 `application_id`，ASCII 为 `SEV1`。
+///
+/// # 为什么建库时要强制落地第 1 页
+///
+/// `Vault::create` 写完 4 KB 头部后，SQLite **不会**立刻写出第 1 页 ——
+/// 实测建库后文件恰好 4096 字节、数据区 0 页。后果是：
+///
+/// **一个合法的全新金库，与一个数据区被整体摧毁的金库，在文件层面完全相同。**
+/// 两者都是「4096 字节 + 有效头部」，无法区分。于是「数据区为空」这件事
+/// 永远带着歧义，工具只能警告而不能判定。
+///
+/// 写入 `application_id` 会脏化第 1 页 —— 该字段就存在第 1 页库头的
+/// **offset 68..72**（已用系统 sqlite3 实测确认，非凭记忆）——
+/// 提交时 SQLite 把它写出，文件因此至少有一个数据页。
+/// 此后「数据区 0 页」就只可能是摧毁，不可能是「刚建库还没写数据」。
+///
+/// `application_id` 是 SQLite 明确留给应用自用的字段，SQLite 不解释它，
+/// 所以占用它没有副作用。
+const VAULT_APPLICATION_ID: i64 = 0x5345_5631;
+
 /// 打开数据库使用的 SQLite 标志：可读写，文件不存在时创建。
 fn open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
@@ -47,11 +67,18 @@ impl Vault {
         if path.exists() {
             return Err(VaultError::AlreadyExists);
         }
+        // 强度门槛只在**建库**时强制，且必须在写盘之前 —— 否则弱口令库已经落地了。
+        validate_password_strength(password)?;
 
         let (header, dek) = Envelope::create_header(password, recovery_key)?;
         fs::write(path, &header)?;
 
-        match Self::open_with_dek(path, dek) {
+        // 标记与打开串在一条链上：标记失败也走同一条清理路径，
+        // 不留一个「建好了但无法与摧毁区分」的金库。
+        match Self::open_with_dek(path, dek).and_then(|conn| {
+            mark_vault_materialized(&conn)?;
+            Ok(conn)
+        }) {
             Ok(conn) => Ok(conn),
             Err(err) => {
                 // 打开失败时不留半个金库：删掉刚写的头文件并撤销 DEK 登记。
@@ -214,8 +241,31 @@ impl Vault {
         let mut header = vec![0u8; HEADER_SIZE as usize];
         file.read_exact(&mut header)?;
         Envelope::validate_header(&header)?;
+
+        // 数据区必须非空。
+        //
+        // 建库时会写 `application_id` 强制 SQLite 落地第 1 页（见
+        // [`VAULT_APPLICATION_ID`]），所以合法金库必然至少有 1 个数据页。
+        // 0 数据页因此是**确定**的摧毁信号，可以放心拒绝。
+        //
+        // 不拦的后果是实测过的：SQLite 把 0 页当成空库，在写入时**新建一套
+        // schema**，于是「库打不开」被伪装成「库是空的」，而且全程不报错。
+        let file_len = file.metadata()?.len();
+        if file_len <= HEADER_SIZE {
+            return Err(VaultError::DataRegionDestroyed { file_len });
+        }
+
         Ok(header)
     }
+}
+
+/// 强制 SQLite 落地第 1 页，使「数据区 0 页」成为无歧义的摧毁信号。
+///
+/// 理由见 [`VAULT_APPLICATION_ID`]。只在建库路径调用 ——
+/// 打开既有库时**绝不能**写，那会改动用户的数据文件。
+fn mark_vault_materialized(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "application_id", VAULT_APPLICATION_ID)?;
+    Ok(())
 }
 
 /// 注入安全 PRAGMA：封死磁盘日志明文泄露，并规范 4KB 扇区对齐。
@@ -229,11 +279,202 @@ fn apply_security_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 新建口令的最小长度，按**字符**计而非字节。
+///
+/// 中文口令是合法的，所以必须走 `chars().count()`：按字节算会让 4 个中文字
+/// （12 字节）被误判成 12 字符，也会让 12 个中文字（36 字节）被算成 36。
+const MIN_PASSWORD_CHARS: usize = 12;
+
+/// 校验**新建**口令的强度。
+///
+/// # 为什么只在建库时强制
+///
+/// 打开路径**绝不**强制这一条：任何能解开 DEK 的口令都必须被接受。
+/// 理由是在 open 时加门槛**安全性上收益为零** —— Argon2id（64 MiB / 3 轮 / 4 通道）
+/// 已经保证了爆破成本，口令长度只影响「用户选的口令在不在爆破可行域内」，
+/// 而那在建库时就已决定。
+///
+/// 反过来，在 open 时强制会把「早期建的弱口令库」变成**打不开的库** ——
+/// 那是把安全策略变成数据丢失，代价远大于收益。
+///
+/// # 为什么不设常见口令黑名单
+///
+/// 黑名单需要一份词表，那是一份要持续维护的数据资产（来源、体积、更新节奏），
+/// 而收益不明确：长度门槛已经挡住 `123456` 这类。若将来要做，
+/// 应独立评估词表来源与体积，不要顺手塞进来。
+pub fn validate_password_strength(password: &str) -> Result<()> {
+    let provided = password.chars().count();
+    if provided < MIN_PASSWORD_CHARS {
+        return Err(VaultError::WeakPassword {
+            provided,
+            minimum: MIN_PASSWORD_CHARS,
+        });
+    }
+    Ok(())
+}
+
 /// 文件不存在时统一报 [`VaultError::DatabaseNotFound`]。
 fn ensure_exists(path: &Path) -> Result<()> {
     if path.exists() {
         Ok(())
     } else {
         Err(VaultError::DatabaseNotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "sev-pwpolicy-{}-{}-{}.db",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// 建库拒绝弱口令，且**不留下半残库文件**。
+    #[test]
+    fn create_rejects_weak_password_without_leaving_a_file() {
+        let path = temp_path("weak");
+        let err = Vault::create(&path, "short", "recovery-key-9013").expect_err("弱口令必须被拒绝");
+
+        // 错误只携带计数，绝不携带口令本身。
+        assert!(
+            matches!(
+                err,
+                VaultError::WeakPassword {
+                    provided: 5,
+                    minimum: 12
+                }
+            ),
+            "错误应携带计数而非口令本身: {err:?}"
+        );
+        assert!(
+            !path.exists(),
+            "拒绝后不得留下文件 —— 否则用户会看到一个打不开的库"
+        );
+    }
+
+    /// 打开路径**不**强制长度门槛。
+    ///
+    /// 这条专门防止「在 open 时也加强度校验」那种错误修法：它会把早期建的
+    /// 弱口令库变成打不开的库，即把安全策略变成数据丢失。
+    #[test]
+    fn open_does_not_enforce_password_length() {
+        let path = temp_path("open");
+        let conn = Vault::create(&path, "a-strong-enough-password", "recovery-key-9013")
+            .expect("建库失败");
+        drop(conn);
+        Vault::forget(&path).ok();
+
+        // 错口令本来就解不开，报的必须是认证失败而**不是**强度不足。
+        let err = Vault::open(&path, "x").expect_err("错口令必须打不开");
+        assert!(
+            matches!(err, VaultError::AuthenticationFailed),
+            "open 路径不得报强度不足，应报认证失败: {err:?}"
+        );
+
+        Vault::forget(&path).ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 建库必须留下至少一个数据页，且 `application_id` 确实落盘。
+    ///
+    /// 这条守的是「数据区 0 页」这个信号的**可用性**：若建库不落地第 1 页，
+    /// 合法空库与被整体摧毁的库在文件层面就完全相同，`sev check` 永远只能
+    /// 警告而不能判定。实测建库后文件为 8232 字节 = 4096 头部 + 1 个物理页。
+    #[test]
+    fn create_materializes_first_page_and_persists_application_id() {
+        let path = temp_path("marker");
+        let conn = Vault::create(&path, "a-strong-enough-password", "recovery-key-9013")
+            .expect("建库失败");
+        drop(conn);
+        Vault::forget(&path).ok();
+
+        let len = std::fs::metadata(&path).expect("读长度失败").len();
+        assert!(
+            len > HEADER_SIZE,
+            "建库后文件必须超过一个头部：{len} 字节。0 数据页会让合法空库与被摧毁的库无法区分"
+        );
+
+        // 标记必须真的落盘，而不是只在内存里。数据区是加密的，
+        // 所以只能通过打开后读 PRAGMA 来验证。
+        let conn = Vault::open(&path, "a-strong-enough-password").expect("打开失败");
+        let id: i64 = conn
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .expect("读 application_id 失败");
+        assert_eq!(
+            id, 0x5345_5631,
+            "application_id 应已持久化（ASCII \"SEV1\"）"
+        );
+        drop(conn);
+
+        Vault::forget(&path).ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 数据区被截断到只剩头部时，打开必须 fail-closed。
+    ///
+    /// 不拦的后果是实测过的：SQLite 把 0 页当成空库、在写入时**新建一套 schema**，
+    /// 于是「库打不开」被伪装成「库是空的」，而且全程不报错。
+    #[test]
+    fn truncated_data_region_is_refused_not_silently_emptied() {
+        let path = temp_path("truncated");
+        let conn = Vault::create(&path, "a-strong-enough-password", "recovery-key-9013")
+            .expect("建库失败");
+        drop(conn);
+        Vault::forget(&path).ok();
+
+        // 截断到恰好一个头部大小 —— 数据区全没。
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("打开失败");
+        f.set_len(HEADER_SIZE).expect("截断失败");
+        drop(f);
+
+        let err =
+            Vault::open(&path, "a-strong-enough-password").expect_err("数据区被摧毁时必须拒绝打开");
+        assert!(
+            matches!(err, VaultError::DataRegionDestroyed { .. }),
+            "应报数据区被摧毁，实际: {err:?}"
+        );
+
+        // 救灾码路径同样必须拒绝 —— 三条凭据路径共用同一个 read_header。
+        let err2 = Vault::open_with_recovery(&path, "recovery-key-9013")
+            .expect_err("救灾码路径也必须拒绝");
+        assert!(
+            matches!(err2, VaultError::DataRegionDestroyed { .. }),
+            "救灾码路径应报数据区被摧毁，实际: {err2:?}"
+        );
+
+        Vault::forget(&path).ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 长度按**字符**计而非字节计 —— 中文口令是合法的。
+    #[test]
+    fn password_length_counts_chars_not_bytes() {
+        // 6 个中文字 = 18 字节但只有 6 字符，必须被拒。
+        assert!(
+            validate_password_strength("口令口令口令").is_err(),
+            "6 个中文字只有 6 字符，不足 12"
+        );
+        // 12 个中文字 = 36 字节、12 字符，必须通过。
+        assert!(
+            validate_password_strength("口令口令口令口令口令口令口令口令口令口令口令口令").is_ok(),
+            "12 个中文字满足门槛，不得按字节误判"
+        );
     }
 }

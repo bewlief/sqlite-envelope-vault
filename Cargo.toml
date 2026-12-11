@@ -44,3 +44,9 @@ chacha20poly1305 = { version = "0.10", features = ["alloc"] }
 sha2 = "0.10"
 rand = "0.8"
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+# 属性测试：喂随机/畸形输入验证「绝不 panic」与「畸形文件绝不被当成合法库打开」。
+# 仅 dev-dependency —— 不进运行时、不进发布产物的依赖树。
+# 验收线见 docs/wayfinder/tickets/07-panic-free-boundary-proptest-scope.md
+proptest = "1"

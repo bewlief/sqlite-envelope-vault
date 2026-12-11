@@ -31,6 +31,18 @@ pub enum VaultError {
     HeaderChecksumMismatch,
     /// 代块 generation 已触及 u32 上限，无法再安全递增。
     HeaderGenerationExhausted,
+    /// 新建口令强度不足。只携带**计数**，绝不携带口令本身。
+    WeakPassword {
+        provided: usize,
+        minimum: usize,
+    },
+    /// 信封头有效，但数据区为空 —— 数据区已被摧毁或截断。
+    ///
+    /// 建库时会强制落地第 1 页，所以合法金库必然至少有 1 个数据页；
+    /// 0 页因此是确定的摧毁信号，不是歧义状态。
+    DataRegionDestroyed {
+        file_len: u64,
+    },
 }
 
 /// 库内统一的 Result 别名。
@@ -76,6 +88,19 @@ impl fmt::Display for VaultError {
                 expected, actual
             ),
             Self::InvalidRecoveryKey(msg) => write!(f, "Invalid recovery key: {}", msg),
+            Self::WeakPassword { provided, minimum } => write!(
+                f,
+                "Password too weak for a new vault: {} characters, minimum {}",
+                provided, minimum
+            ),
+            Self::DataRegionDestroyed { file_len } => write!(
+                f,
+                "Envelope header is valid but the data region is empty (file is {} bytes): \
+                 the data region was destroyed or truncated. A newly created vault always \
+                 materialises at least one page, so this is not an unused vault. \
+                 Stop writing and restore from backup.",
+                file_len
+            ),
         }
     }
 }

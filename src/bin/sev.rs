@@ -34,7 +34,9 @@ use std::process::ExitCode;
 
 use rusqlite::Connection;
 // 这些常量定义在 envelope 模块中，crate 根只 re-export 了其中一部分。
-use sqlite_envelope_vault::envelope::{BLOCK_COUNT, BLOCK_SIZE, MAGIC, VERSION};
+use sqlite_envelope_vault::envelope::{
+    BLOCK_COUNT, BLOCK_SIZE, MAGIC, PHYSICAL_PAGE_SIZE, VERSION,
+};
 use sqlite_envelope_vault::{Envelope, RecoveryKey, HEADER_SIZE};
 
 /// 用法错误。
@@ -135,6 +137,15 @@ mod layout {
     pub const MAGIC: usize = 0;
     pub const VERSION: usize = 8;
     pub const FLAGS: usize = 9;
+    /// 各槽位自己的启用字节。
+    ///
+    /// **打开路径真正的门是这三个，不是 `FLAGS`。** `FLAGS` 只被诊断工具读取，
+    /// 库里从不据它走控制流 —— 所以只报 `FLAGS` 会让本工具的输出与真实行为不一致。
+    pub const SLOT0_ACTIVE: usize = 16;
+    pub const SLOT1_ACTIVE: usize = 144;
+    pub const SLOT2_ACTIVE: usize = 272;
+    /// 槽位启用标志值。
+    pub const SLOT_ACTIVE: u8 = 0x01;
 }
 
 fn main() -> ExitCode {
@@ -162,9 +173,13 @@ fn main() -> ExitCode {
 
 fn usage_text() -> &'static str {
     "用法:\n  \
-     sev --action=check --file=<db> [--reveal-keys]\n  \
-     sev --action=ddl   --file=<db>\n  \
-     sev --action=query --file=<db> --sql=<file.sql>\n\n\
+     sev --action=create --file=<db> [--recovery=<码>] [--password=<值>]\n  \
+     sev --action=check  --file=<db> [--reveal-keys]\n  \
+     sev --action=ddl    --file=<db>\n  \
+     sev --action=query  --file=<db> --sql=<file.sql>\n\n\
+     create: 不给 --recovery 时自动生成 BIP-39 24 词救灾码并打印到 stdout，\n\
+             **仅显示一次**，请立即离线保存。口令须 ≥ 12 字符。\n\
+             文件已存在时拒绝覆盖。\n\n\
      口令: --password=<值>（argv 可见，仅调试用）\n      \
            --password-stdin（从 stdin 读，推荐脚本使用）\n      \
            都不给则交互提示"
@@ -301,7 +316,22 @@ fn trim_newline(s: &str) -> String {
 /// 第 3 层用口令真正解出 DEK。层数越深，能证明的事越多：
 /// 前两层只说明头部没被写坏，第 3 层才说明"这个口令确实能开这个库"。
 fn action_check(args: &Args) -> Result<(), CliError> {
-    let header = fs::read(&args.file)
+    // 只读头部 + 取文件长度，**不整文件读入**。
+    //
+    // 本函数只需要前 4096 字节，外加总长度（`[数据区]` 那段要用）。
+    // 原先的 `fs::read` 会把整个文件拉进内存 —— 金库可以任意大，
+    // 大库上这就是分配失败 abort，是 03 票清点出的 43 个 panic 面里
+    // **唯一真能 panic 的一处**（P42）。改成只读头部后这个面直接消失，
+    // 比「加一个大小上限」更彻底：上限要拍一个数，而这里根本不需要读。
+    let file_len = fs::metadata(&args.file)
+        .map_err(|e| CliError::Io(format!("无法访问 {}: {}", args.file.display(), e)))?
+        .len();
+
+    let mut header: Vec<u8> = Vec::new();
+    let mut file = fs::File::open(&args.file)
+        .map_err(|e| CliError::Io(format!("无法打开 {}: {}", args.file.display(), e)))?;
+    let mut limited = std::io::Read::take(&mut file, HEADER_SIZE);
+    std::io::Read::read_to_end(&mut limited, &mut header)
         .map_err(|e| CliError::Io(format!("无法读取 {}: {}", args.file.display(), e)))?;
 
     if header.len() < HEADER_SIZE as usize {
@@ -313,7 +343,42 @@ fn action_check(args: &Args) -> Result<(), CliError> {
     }
 
     println!("文件: {}", args.file.display());
-    println!("总大小: {} 字节", header.len());
+    // 用 metadata 的长度而非 header.len()：header 只装了前 4096 字节。
+    println!("总大小: {} 字节", file_len);
+
+    // ---- 数据区状态 ----
+    // 头部有效 ≠ 数据还在。数据区被整体摧毁时文件会缩回恰好一个头部大小，
+    // 而 SQLite 把 0 数据页当成空库、在写入时**新建一套 schema** ——
+    // 于是「库打不开」变成了「库是空的」，且全程没有任何报错。
+    // 本工具必须把这件事说出来：否则第 3 层那句「口令确实能解出 DEK」
+    // 会被误读成「数据完好」。
+    //
+    // 这里**曾经**不能把 0 数据页判为错误 —— 那时 `--action=create` 之后文件
+    // 恰好 4096 字节，「刚建库还没写数据」与「数据区被摧毁」无法区分。
+    // 现在 `Vault::create` 会写 `application_id` 强制落地第 1 页，合法金库
+    // 必然 ≥ 1 数据页，所以 0 页是**确定**的摧毁信号，可以判死。
+    println!("\n[数据区]");
+    let data_bytes = (file_len as usize).saturating_sub(HEADER_SIZE as usize);
+    let page = PHYSICAL_PAGE_SIZE as usize;
+    let data_pages = data_bytes / page;
+    let trailing = data_bytes % page;
+    let data_region_destroyed = data_pages == 0;
+    println!("  数据区: {} 字节 = {} 个物理页", data_bytes, data_pages);
+    if trailing != 0 {
+        println!(
+            "  ⚠ 尾部有 {} 字节不足一个物理页 —— 文件可能被截断过",
+            trailing
+        );
+    }
+    if data_pages == 0 {
+        // 建库时会写 `application_id` 强制 SQLite 落地第 1 页，所以合法金库
+        // 必然至少有 1 个数据页。0 页因此是**确定**的摧毁信号，不再是歧义状态。
+        println!("  ⚠ 数据区为空 —— **数据区已被摧毁或截断**。");
+        println!("    新建的金库必然至少有 1 个数据页（建库时写入 application_id");
+        println!("    强制落地第 1 页），所以 0 页不可能是「刚建库还没写数据」。");
+        println!("    请立即停止写入并恢复备份 —— 继续写入会让 SQLite");
+        println!("    新建一套空 schema，把「库打不开」伪装成「库是空的」。");
+    }
 
     // ---- 第 1 层：魔数与版本 ----
     let magic = &header[layout::MAGIC..layout::MAGIC + 8];
@@ -395,6 +460,24 @@ fn action_check(args: &Args) -> Result<(), CliError> {
         on_off(flags & sqlite_envelope_vault::flags::HW_ACTIVE != 0)
     );
 
+    // 上面那三行读的是 FLAGS 字节，而 FLAGS **从不参与控制流**。
+    // 打开路径真正的门是各槽自己的启用字节。只报 FLAGS 会让本工具的输出
+    // 与真实行为不一致 —— 曾出现「三个槽全未启用」紧跟着「结论: 通过」
+    // 的自相矛盾输出。两组都报，并说明哪一组才是门。
+    println!("\n  各槽位实际启用状态（打开路径真正的门）:");
+    println!(
+        "    密码槽 (Slot 0): {}",
+        on_off(active_block[layout::SLOT0_ACTIVE] == layout::SLOT_ACTIVE)
+    );
+    println!(
+        "    恢复槽 (Slot 1): {}",
+        on_off(active_block[layout::SLOT1_ACTIVE] == layout::SLOT_ACTIVE)
+    );
+    println!(
+        "    硬件槽 (Slot 2): {}",
+        on_off(active_block[layout::SLOT2_ACTIVE] == layout::SLOT_ACTIVE)
+    );
+
     // ---- 第 3 层：用口令真正解出 DEK ----
     println!("\n[第 3 层] 口令验证");
     let password = read_password(&args.password)?;
@@ -409,6 +492,17 @@ fn action_check(args: &Args) -> Result<(), CliError> {
                 println!("\n[密钥材料]");
                 // Zeroizing 实现 Deref<Target=[u8;32]>，需解一层才能拿到字节切片。
                 println!("  DEK: {}", hex(&*dek));
+            }
+
+            // 头部与口令都没问题，但数据区已经没了。
+            //
+            // 必须在这里转成非 0 退出码：否则本工具会一边打印「数据区已被摧毁」
+            // 一边退出 0，脚本会把故障当成功继续往下走。这一条是
+            // `tests/sev_cli.rs` 的 `check_reports_destroyed_data_region`
+            // 抓出来的真 bug，不是预防性改动。
+            if data_region_destroyed {
+                println!("\n结论:   失败 —— 数据区已被摧毁（详见上方 [数据区] 段）");
+                return Err(CliError::Io("数据区已被摧毁或截断".into()));
             }
             Ok(())
         }
