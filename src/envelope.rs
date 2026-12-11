@@ -90,9 +90,12 @@ const ARGON2_LANES: u32 = 4;
 // 代块字段偏移量（均相对块首）
 // ---------------------------------------------------------------------------
 
-const OFF_MAGIC: usize = 0;
-const OFF_VERSION: usize = 8;
-const OFF_FLAGS: usize = 9;
+/// 魔数偏移。公开给诊断工具，避免它们手抄一份 —— 手抄的那份不会跟着这里变。
+pub const OFF_MAGIC: usize = 0;
+/// 版本字段偏移。
+pub const OFF_VERSION: usize = 8;
+/// 标志位偏移。注意它**从不参与控制流**，只供诊断显示。
+pub const OFF_FLAGS: usize = 9;
 /// Generation 字段起始偏移，占用 10..14。
 const OFF_GENERATION: usize = OFF_FLAGS + 1;
 /// Generation 字段宽度（字节）。
@@ -194,6 +197,153 @@ struct ActiveBlock<'a> {
     generation: u32,
     /// 指向 `header` 内部的块切片，长度恒为 [`BLOCK_SIZE`]。
     bytes: &'a [u8],
+}
+
+// ---------------------------------------------------------------------------
+// 信封头的具名视图
+// ---------------------------------------------------------------------------
+
+/// 已解析的信封头视图：指向调用方持有的 4 KB 头部，**零拷贝**。
+///
+/// # 为什么要这个类型
+///
+/// [`Envelope::resolve_block`] 原先返回裸 `&[u8]`，于是每个消费者都得自己按偏移量
+/// 索引；而 `sev` 还**手抄了一份偏移常量**，两份之间没有任何联系 —— 改
+/// `envelope.rs` 的槽位偏移，`sev check` 会继续打印过时的值，**编译器不会报错**。
+///
+/// 有了这个类型，「Slot 1 是否启用」是字段访问而不是偏移算术。
+///
+/// **磁盘布局没有因此改变一个字节**：本类型只改善读取方式，所有封存 / 校验 /
+/// 轮换逻辑原样不动。写入路径仍然直接用偏移常量操作 `&mut [u8]`。
+#[derive(Debug, Clone, Copy)]
+pub struct Header<'a> {
+    block: &'a [u8],
+}
+
+/// Slot 0 与 Slot 1 共用的凭据槽位形状。
+///
+/// 两者逐字相同（active + salt + nonce + wrapped），所以合成一个类型。
+/// Slot 2 形状不同（多 provider 与 key_id），见 [`HardwareSlot`]。
+#[derive(Debug, Clone, Copy)]
+pub struct CredentialSlot<'a> {
+    active: bool,
+    salt: &'a [u8],
+    nonce: &'a [u8],
+    wrapped: &'a [u8],
+}
+
+/// Slot 2（硬件安全槽）：比凭据槽多 provider 与 key_id。
+///
+/// 没有并入 [`CredentialSlot`] 是因为它多两个字段 —— 强行统一会造出一个
+/// 「有两个字段永远为空」的类型，那是为了统一而统一。
+#[derive(Debug, Clone, Copy)]
+pub struct HardwareSlot<'a> {
+    active: bool,
+    provider: u8,
+    key_id: &'a [u8],
+    nonce: &'a [u8],
+    wrapped: &'a [u8],
+}
+
+impl<'a> Header<'a> {
+    /// 从 4 KB 头部解析出活动代块。
+    ///
+    /// 与 [`Envelope::resolve_block`] 同一套规则：逐块校验，丢弃校验失败的，
+    /// 取 generation 最大者；两块都不可用时才报错。
+    pub fn resolve(bytes: &'a [u8]) -> Result<Header<'a>> {
+        Ok(Header {
+            block: Envelope::resolve_block(bytes)?,
+        })
+    }
+
+    /// 活动代块的代序号。
+    pub fn generation(&self) -> u32 {
+        read_generation(self.block)
+    }
+
+    /// 活动代块的标志位。
+    ///
+    /// 注意：标志位**从不参与控制流** —— 打开路径真正的门是各槽位自己的启用字节。
+    /// 只报标志位会让诊断输出与真实行为不一致。
+    pub fn flags(&self) -> u8 {
+        self.block[OFF_FLAGS]
+    }
+
+    /// Slot 0（日常密码槽）。
+    pub fn password_slot(&self) -> CredentialSlot<'a> {
+        CredentialSlot {
+            active: self.block[SLOT0_ACTIVE] == SLOT_ACTIVE,
+            salt: &self.block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE],
+            nonce: &self.block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE],
+            wrapped: &self.block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE],
+        }
+    }
+
+    /// Slot 1（紧急恢复槽）。
+    pub fn recovery_slot(&self) -> CredentialSlot<'a> {
+        CredentialSlot {
+            active: self.block[SLOT1_ACTIVE] == SLOT_ACTIVE,
+            salt: &self.block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE],
+            nonce: &self.block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE],
+            wrapped: &self.block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE],
+        }
+    }
+
+    /// Slot 2（硬件安全槽）。未启用时 [`HardwareSlot::is_active`] 为 `false`。
+    pub fn hardware_slot(&self) -> HardwareSlot<'a> {
+        HardwareSlot {
+            active: self.block[SLOT2_ACTIVE] == SLOT_ACTIVE,
+            provider: self.block[SLOT2_PROVIDER],
+            key_id: &self.block[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE],
+            nonce: &self.block[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE],
+            wrapped: &self.block[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE],
+        }
+    }
+
+    /// 校验 generation 绑定。**只能在解出 DEK 之后调用** —— 没有 DEK 就无从校验。
+    pub fn verify_generation_binding(&self, dek: &[u8; DEK_SIZE]) -> Result<()> {
+        verify_generation_binding(self.block, dek)
+    }
+
+    /// 底层字节。仅供写入路径与逐块诊断使用 —— 能用字段访问的地方别用它。
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.block
+    }
+}
+
+impl<'a> CredentialSlot<'a> {
+    /// 槽位是否启用。**这是打开路径真正的门。**
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+    pub fn salt(&self) -> &'a [u8] {
+        self.salt
+    }
+    pub fn nonce(&self) -> &'a [u8] {
+        self.nonce
+    }
+    /// 被包裹的 DEK：`DEK_SIZE` 密文 + `TAG_SIZE` 认证标签。
+    pub fn wrapped(&self) -> &'a [u8] {
+        self.wrapped
+    }
+}
+
+impl<'a> HardwareSlot<'a> {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+    pub fn provider(&self) -> u8 {
+        self.provider
+    }
+    pub fn key_id(&self) -> &'a [u8] {
+        self.key_id
+    }
+    pub fn nonce(&self) -> &'a [u8] {
+        self.nonce
+    }
+    pub fn wrapped(&self) -> &'a [u8] {
+        self.wrapped
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -498,21 +648,14 @@ impl Envelope {
         header: &[u8],
         password: &str,
     ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
-        let block = Self::resolve_block(header)?;
-        if block[SLOT0_ACTIVE] != SLOT_ACTIVE {
+        let hdr = Header::resolve(header)?;
+        let slot = hdr.password_slot();
+        if !slot.is_active() {
             return Err(VaultError::SlotInactive("Password slot (Slot 0)"));
         }
 
-        let salt = &block[SLOT0_SALT..SLOT0_SALT + SALT_SIZE];
-        let nonce = &block[SLOT0_NONCE..SLOT0_NONCE + NONCE_SIZE];
-        let wrapped = &block[SLOT0_WRAPPED..SLOT0_WRAPPED + DEK_SIZE + TAG_SIZE];
-
-        let kek = Self::derive_kek(password, salt)?;
-        let dek = Self::unwrap_dek(&kek, nonce, wrapped)?;
-        // 解出 DEK 之后才可能验证代块绑定 —— 这是挡住「伪造 generation 的头部接管」
-        // 的唯一时机：没有 DEK 就无从校验那份绑定。
-        verify_generation_binding(block, &dek)?;
-        Ok(dek)
+        let kek = Self::derive_kek(password, slot.salt())?;
+        Self::unlock_with_kek(&hdr, &kek, slot.nonce(), slot.wrapped())
     }
 
     /// 使用紧急恢复码解锁 Slot 1。
@@ -520,18 +663,31 @@ impl Envelope {
         header: &[u8],
         recovery_key: &str,
     ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
-        let block = Self::resolve_block(header)?;
-        if block[SLOT1_ACTIVE] != SLOT_ACTIVE {
+        let hdr = Header::resolve(header)?;
+        let slot = hdr.recovery_slot();
+        if !slot.is_active() {
             return Err(VaultError::SlotInactive("Recovery slot (Slot 1)"));
         }
 
-        let salt = &block[SLOT1_SALT..SLOT1_SALT + SALT_SIZE];
-        let nonce = &block[SLOT1_NONCE..SLOT1_NONCE + NONCE_SIZE];
-        let wrapped = &block[SLOT1_WRAPPED..SLOT1_WRAPPED + DEK_SIZE + TAG_SIZE];
+        let kek = Self::derive_kek(recovery_key, slot.salt())?;
+        Self::unlock_with_kek(&hdr, &kek, slot.nonce(), slot.wrapped())
+    }
 
-        let kek = Self::derive_kek(recovery_key, salt)?;
-        let dek = Self::unwrap_dek(&kek, nonce, wrapped)?;
-        verify_generation_binding(block, &dek)?;
+    /// 三条解锁路径的共用尾部：解封 DEK + 校验 generation 绑定。
+    ///
+    /// 公开 API 保持三个名字不变 —— `unlock_with_password` 比
+    /// `unlock(header, slot, kek_source)` 对调用方更清楚，它把「用哪个凭据」
+    /// 写在了名字里。**去重在实现里做，不拿可读性换接口宽度。**
+    fn unlock_with_kek(
+        hdr: &Header<'_>,
+        kek: &[u8; KEK_SIZE],
+        nonce: &[u8],
+        wrapped: &[u8],
+    ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+        let dek = Self::unwrap_dek(kek, nonce, wrapped)?;
+        // 解出 DEK 之后才可能验证代块绑定 —— 这是挡住「伪造 generation 的头部接管」
+        // 的唯一时机：没有 DEK 就无从校验那份绑定。
+        hdr.verify_generation_binding(&dek)?;
         Ok(dek)
     }
 
@@ -581,17 +737,13 @@ impl Envelope {
         header: &[u8],
         hw_kek: &[u8; KEK_SIZE],
     ) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
-        let block = Self::resolve_block(header)?;
-        if block[SLOT2_ACTIVE] != SLOT_ACTIVE {
+        let hdr = Header::resolve(header)?;
+        let slot = hdr.hardware_slot();
+        if !slot.is_active() {
             return Err(VaultError::SlotInactive("Hardware slot (Slot 2)"));
         }
 
-        let nonce = &block[SLOT2_NONCE..SLOT2_NONCE + NONCE_SIZE];
-        let wrapped = &block[SLOT2_WRAPPED..SLOT2_WRAPPED + DEK_SIZE + TAG_SIZE];
-
-        let dek = Self::unwrap_dek(hw_kek, nonce, wrapped)?;
-        verify_generation_binding(block, &dek)?;
-        Ok(dek)
+        Self::unlock_with_kek(&hdr, hw_kek, slot.nonce(), slot.wrapped())
     }
 
     /// 将数据库绑定至硬件安全槽：用 hw_kek 包裹 DEK 写入 Slot 2。
@@ -638,14 +790,15 @@ impl Envelope {
 
     /// 读取 Slot 2 的硬件元信息；未激活时返回 `None`。
     pub fn get_hardware_slot_info(header: &[u8]) -> Result<Option<HardwareSlotInfo>> {
-        let block = Self::resolve_block(header)?;
-        if block[SLOT2_ACTIVE] != SLOT_ACTIVE {
+        let hdr = Header::resolve(header)?;
+        let slot = hdr.hardware_slot();
+        if !slot.is_active() {
             return Ok(None);
         }
         let mut key_id = [0u8; DEK_SIZE];
-        key_id.copy_from_slice(&block[SLOT2_KEY_ID..SLOT2_KEY_ID + DEK_SIZE]);
+        key_id.copy_from_slice(slot.key_id());
         Ok(Some(HardwareSlotInfo {
-            provider: block[SLOT2_PROVIDER],
+            provider: slot.provider(),
             key_id,
         }))
     }

@@ -35,7 +35,7 @@ use std::process::ExitCode;
 use rusqlite::Connection;
 // 这些常量定义在 envelope 模块中，crate 根只 re-export 了其中一部分。
 use sqlite_envelope_vault::envelope::{
-    BLOCK_COUNT, BLOCK_SIZE, MAGIC, PHYSICAL_PAGE_SIZE, VERSION,
+    Header, BLOCK_COUNT, BLOCK_SIZE, MAGIC, OFF_MAGIC, OFF_VERSION, PHYSICAL_PAGE_SIZE, VERSION,
 };
 use sqlite_envelope_vault::{Envelope, RecoveryKey, HEADER_SIZE};
 
@@ -131,22 +131,14 @@ enum RecoverySource {
     Stdin,
 }
 
-/// 头部字段偏移（块内相对）。与 `envelope.rs` 的文档化布局一致；
-/// 这里重复定义是为了让诊断工具不必依赖库的内部常量。
-mod layout {
-    pub const MAGIC: usize = 0;
-    pub const VERSION: usize = 8;
-    pub const FLAGS: usize = 9;
-    /// 各槽位自己的启用字节。
-    ///
-    /// **打开路径真正的门是这三个，不是 `FLAGS`。** `FLAGS` 只被诊断工具读取，
-    /// 库里从不据它走控制流 —— 所以只报 `FLAGS` 会让本工具的输出与真实行为不一致。
-    pub const SLOT0_ACTIVE: usize = 16;
-    pub const SLOT1_ACTIVE: usize = 144;
-    pub const SLOT2_ACTIVE: usize = 272;
-    /// 槽位启用标志值。
-    pub const SLOT_ACTIVE: u8 = 0x01;
-}
+// 这里曾经有一个 `mod layout`，手抄了 7 个头部偏移常量，注释说这是
+// 「让诊断工具不必依赖库的内部常量」。那个理由是假的：同一文件上方一直在从
+// `envelope` import `MAGIC` / `VERSION` / `BLOCK_SIZE`，所以布局知识是
+// **一半共享、一半手抄**，两份之间没有任何联系 —— 改 `envelope.rs` 的槽位偏移，
+// 本工具会继续打印过时的值，编译器不会报错。
+//
+// 现在偏移量从 `envelope` 公开导入（`OFF_MAGIC` / `OFF_VERSION`），
+// 槽位状态问 `Header` 要。分叉已消除。
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -381,8 +373,8 @@ fn action_check(args: &Args) -> Result<(), CliError> {
     }
 
     // ---- 第 1 层：魔数与版本 ----
-    let magic = &header[layout::MAGIC..layout::MAGIC + 8];
-    let version = header[layout::VERSION];
+    let magic = &header[OFF_MAGIC..OFF_MAGIC + 8];
+    let version = header[OFF_VERSION];
     println!("\n[第 1 层] 标识");
     println!(
         "  魔数:   {} ({})",
@@ -443,9 +435,14 @@ fn action_check(args: &Args) -> Result<(), CliError> {
     println!("  活动块: {}（generation 最大且校验通过）", active.0);
     println!("  结论:   通过");
 
-    // 标志位来自活动块内部。
-    let active_block = &header[active.0 * block_size..active.0 * block_size + block_size];
-    let flags = active_block[layout::FLAGS];
+    // 标志位与槽位状态都问 `Header` 要，不再自己按偏移量索引字节。
+    //
+    // 原先这里手抄了一份偏移常量（`mod layout`），而同一文件上方又在从
+    // `envelope` import 别的常量 —— 布局知识一半共享一半手抄，两份之间没有
+    // 任何联系：改 `envelope.rs` 的槽位偏移，本工具会继续打印过时的值，
+    // **编译器不会报错**。现在偏移与槽位语义都只有一个来源。
+    let hdr = Header::resolve(&header)?;
+    let flags = hdr.flags();
     println!("\n  标志位: 0b{:08b}", flags);
     println!(
         "    密码槽: {}",
@@ -461,21 +458,21 @@ fn action_check(args: &Args) -> Result<(), CliError> {
     );
 
     // 上面那三行读的是 FLAGS 字节，而 FLAGS **从不参与控制流**。
-    // 打开路径真正的门是各槽自己的启用字节。只报 FLAGS 会让本工具的输出
+    // 打开路径真正的门是各槽自己的启用状态。只报 FLAGS 会让本工具的输出
     // 与真实行为不一致 —— 曾出现「三个槽全未启用」紧跟着「结论: 通过」
     // 的自相矛盾输出。两组都报，并说明哪一组才是门。
     println!("\n  各槽位实际启用状态（打开路径真正的门）:");
     println!(
         "    密码槽 (Slot 0): {}",
-        on_off(active_block[layout::SLOT0_ACTIVE] == layout::SLOT_ACTIVE)
+        on_off(hdr.password_slot().is_active())
     );
     println!(
         "    恢复槽 (Slot 1): {}",
-        on_off(active_block[layout::SLOT1_ACTIVE] == layout::SLOT_ACTIVE)
+        on_off(hdr.recovery_slot().is_active())
     );
     println!(
         "    硬件槽 (Slot 2): {}",
-        on_off(active_block[layout::SLOT2_ACTIVE] == layout::SLOT_ACTIVE)
+        on_off(hdr.hardware_slot().is_active())
     );
 
     // ---- 第 3 层：用口令真正解出 DEK ----
