@@ -2,402 +2,397 @@
 
 针对客户端单用户场景设计的纯 Rust 单文件信封加密 (Envelope Encryption) SQLite 存储加固库。
 
+> **本文档不是事实来源。** 优先级见 [VERIFICATION.md](VERIFICATION.md)：
+> RFC / BIP / SQLite 官方规范 > 磁盘字节布局（由一致性测试固化）> 本文档 > 代码注释。
+>
+> 更新于 2026-12-11，对齐信封格式 **v5**。
+> 威胁模型与加固决策记录在 [安全加固地图](docs/wayfinder/security-hardening.md)，
+> 不在本文档重复。
+
 ## 核心特性
 
-*   **严格单文件交付**：4KB 独立头部信封区内嵌于数据库文件本身，无需任何外部伴生元数据文件，保持单一 `.db` 文件分发便利性。
-*   **三槽位信封架构**：
-    *   **Slot 0 (日常主密码槽)**：基于 Argon2id (64MB 内存, 3 轮, 4 通道) 派生 KEK 封装 DEK。
-    *   **Slot 1 (紧急恢复码槽)**：24 词助记词/恢复码独立派生 KEK 封装同一 DEK，提供硬件损坏或忘记密码时的灾难恢复救生通道。
-    *   **Slot 2 (硬件安全槽)**：对接 macOS Keychain/Touch ID、Windows Hello/DPAPI、Linux TPM 2.0，提供极速免密与生物识别解锁。
-*   **毫秒级无损改密**：修改密码仅需重算 Slot 0 的 128 字节头部信封，耗时 < 1ms，海量数据页完全不动，改密途中断电绝不坏库。
-*   **现代密码学防御 (XChaCha20-Poly1305)**：
-    *   采用 192-bit (24 字节) 扩展 Nonce，彻底消除高频重写场景下的随机 Nonce 碰撞风险。
-    *   **AAD 页码强绑定**：每一页加密均注入物理页码 (大端序) 作为附加认证数据 (AAD)，物理调换页面将 100% 触发验签熔断。
-*   **窗口化切片 I/O (零 Panic)**：底层 VFS 完整支持 SQLite 100 字节 Header 读取与非对齐子切片 I/O，杜绝切片长度不匹配崩溃。
-*   **全封闭防泄露策略**：默认强制内存日志模式 (`journal_mode = MEMORY`, `temp_store = MEMORY`)，杜绝回滚日志与临时表明文落盘。
-    *   ⚠️ 该承诺**依赖调用方不修改这两个 pragma**。VFS 明确不加密非主库文件，
-        应用一旦改用 `journal_mode = DELETE`，回滚日志会以明文落盘（实测
-        12MB、权限 `0644`）。已接受的代价与备选方案见
-        [ADR-0001](docs/decisions/0001-journal-mode-memory.md)。
-*   **高度可扩展、可测试的硬件抽象**：通过 `HardwareProvider` Trait 解耦具体的底层芯片实现，并内置 `MockHardwareProvider` 支撑单元测试与故障注入测试。
-*   **内存生命周期保护**：密钥与解密中间状态由 `zeroize::Zeroizing` 严格管理，作用域退出或连接关闭时自动清零。
+- **严格单文件交付**：4KB 头部信封区内嵌于数据库文件本身，无任何伴生元数据文件。
+- **三槽位信封架构**，三个槽位包裹**同一把 DEK**：
+  - **Slot 0（日常主密码槽）**：Argon2id（64 MiB / 3 轮 / 4 通道）派生 KEK 包裹 DEK。
+  - **Slot 1（紧急恢复码槽）**：24 词助记词独立派生 KEK 包裹同一把 DEK，提供忘记密码时的灾难恢复通道。
+  - **Slot 2（硬件安全槽）**：对接 macOS Keychain / Windows 凭据管理器，KEK **直接由硬件给出**，不经 Argon2id。
+- **O(1) 改密**：改密只重包装 Slot 0，**DEK 不变**，数据区零迁移。写入量恒为 2048 字节，与库体积无关。
+- **抗断电**：改密走 A/B 双代协议，只写非活动块并 `fsync`；旧块全程不被触碰，掉电最多留下一个半写块，其校验和必然失配，读端自动丢弃并回落旧块。
+- **现代密码学原语**：
+  - XChaCha20-Poly1305，192-bit（24 字节）随机 Nonce，每页独立。
+  - **AAD 绑定页号**（4 字节大端序）：物理调换页面必然验签失败。
+- **窗口化切片 I/O**：VFS 支持 SQLite 的非对齐子切片读写，避免切片长度不匹配导致的越界。
+- **默认杜绝伴生文件落盘**：强制 `journal_mode = MEMORY` + `temp_store = MEMORY`。
+  - ⚠️ 该承诺**依赖调用方不修改这两个 pragma**，且**有已实测的代价**：崩溃落在未提交事务窗口内时，未提交数据会永久留在库里且 `integrity_check` 仍报 `ok`。取舍数据与被拒绝的备选见 [ADR-0001](docs/decisions/0001-journal-mode-memory.md)。
+- **可测试的硬件抽象**：`HardwareProvider` trait + `MockHardwareProvider` 支撑单元测试与故障注入。
+- **内存生命周期保护**：密钥与解密中间状态由 `zeroize::Zeroizing` 管理。
 
-## 快速上手与集成指南
+### 本轮加固新增（2026-12-10 / 12-11）
+
+- **generation 绑定**：每个代块携带一份用 DEK 加密的 generation，挡住「改 generation + 重算无密钥校验和」的头部伪造。见下文[完整性保证](#完整性保证与它的边界)。
+- **建库落地标记页**：写入 `application_id` 强制 SQLite 落地第 1 页，使「数据区 0 页」成为无歧义的摧毁信号。
+- **数据区拒绝**：头部有效但数据区为空时，三条打开路径与三条变更路径一律 fail-closed。
+- **口令强度门槛**：建库时要求 ≥ 12 字符（按字符计，非字节）。**打开时不强制**。
+
+## 快速上手
 
 ### 1. 引入依赖
-
-在你的 `Cargo.toml` 中添加：
 
 ```toml
 [dependencies]
 sqlite_envelope_vault = { path = "path/to/sqlite-envelope-vault" }
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 ```
+
+> `rusqlite` 的 `bundled` 特性会编译内置的 C 版 SQLite amalgamation。
+> **加密层是纯 Rust，但 SQLite 引擎本体不是** —— 不要对外声称「无 C 依赖」。
 
 ### 2. 基本用法
 
 ```rust
 use std::path::Path;
-use sqlite_envelope_vault::{Vault, RecoveryKey, VaultError};
+use sqlite_envelope_vault::{RecoveryKey, Vault};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_path = Path::new("secure_vault.db");
+    // 建库时口令须 ≥ 12 字符。打开时不校验长度 —— 见下文「口令强度」的理由。
     let password = "MySecurePassword#2026";
 
-    // 方式 A: 生成符合 BIP-39 工业标准的 24 词英文助记词救灾码 (256-bit 熵 + 8-bit Checksum)
+    // 救灾码：BIP-39 24 词英文（256-bit 熵 + 8-bit 校验和）
     let recovery_words = RecoveryKey::generate_bip39_24_words();
+    // 也可用 BIP-39 中文 24 字：RecoveryKey::generate_bip39_chinese_24()
+    // 或 FileVault 风格短码：RecoveryKey::generate_filevault_key()
 
-    // 方式 B: 生成符合 BIP-39 官方规范的 24 汉字简体中文救灾码 (母语友好，紧凑连写，带 8-bit Checksum)
-    // let recovery_words = RecoveryKey::generate_bip39_chinese_24();
-    // 示例：“的 一 是 在 不 了 有 和 人 这 中 大 为 上 个 国 我 以 要 他 时 来 用 们” (支持空格分隔或 24 字无空格连写)
-
-    // 方式 C: 也可生成 Apple FileVault / 1Password 风格的短格式恢复码 (带加权校验)
-    // let recovery_words = RecoveryKey::generate_filevault_key(); // XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
-
-    // 1. 创建全新加密金库
+    // 1. 建库。**救灾码是必需参数**，且只打印一次，请立即离线保存。
     let conn = Vault::create(db_path, password, &recovery_words)?;
     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, secret TEXT);", [])?;
     conn.execute("INSERT INTO users (secret) VALUES (?)", ["绝密财务数据"])?;
     drop(conn);
+    Vault::forget(db_path)?;
 
-    // 2. 使用主密码解锁
+    // 2. 主密码解锁
     let conn = Vault::open(db_path, password)?;
-    let secret: String = conn.query_row("SELECT secret FROM users WHERE id = 1", [], |r| r.get(0))?;
-    println!("解密得到数据: {}", secret);
+    let secret: String =
+        conn.query_row("SELECT secret FROM users WHERE id = 1", [], |r| r.get(0))?;
+    println!("解密得到数据: {secret}");
     drop(conn);
+    Vault::forget(db_path)?;
 
-    // 3. 毫秒级修改主密码 (仅重加密 Slot 0，数据区零迁移)
+    // 3. O(1) 改密：只重包装 Slot 0，数据区零迁移
     Vault::change_password(db_path, password, "NewPassword#8888")?;
 
-    // 4. 灾备救生通道: 主密码遗忘时使用助记词救灾码解锁
+    // 4. 救灾通道：主密码遗忘时用救灾码解锁
     let conn = Vault::open_with_recovery(db_path, &recovery_words)?;
+    drop(conn);
 
     Ok(())
 }
+```
 
-3. 高级用法：硬件安全芯片与免密 (HardwareProvider)
+> **`Vault::forget` 不是可选的。** `rusqlite::Connection` 没有关闭回调，
+> 所以库无法在连接销毁时自动清理 DEK。`drop(conn)` 之后必须调用 `forget`，
+> 否则明文 DEK 会在进程内一直驻留。
 
-本库通过 HardwareProvider Trait 抽象了安全芯片与系统钥匙串，并针对不同操作系统进行了物理拆分：
+### 3. 口令强度：为什么只在建库时强制
 
-MacKeychainProvider: 专为 macOS 设计，对接 Apple Keychain Services，受 Touch ID / Secure Enclave 保护；
-WinKeychainProvider: 专为 Windows 设计，对接 Windows 凭据管理器与 DPAPI，受当前用户凭据及主板 TPM 芯片保护；
-PlatformKeychainProvider: 自动根据目标操作系统解析为原生对应的钥匙串类型别名；
-MockHardwareProvider: 在 CI 或本地单测中模拟生物识别拒绝、芯片超时与密钥篡改。
+打开路径**绝不**校验口令长度。理由是在 open 时加门槛**安全性收益为零** ——
+Argon2id 已经保证了爆破成本，口令长度只影响「用户选的口令在不在爆破可行域内」，
+而那在建库时就已决定。反过来，在 open 时强制会把早期建的弱口令库变成
+**打不开的库**，那是把安全策略变成数据丢失。
+
+### 4. 硬件安全槽与免密解锁
+
+`HardwareProvider` trait 抽象了安全芯片与系统钥匙串。**注意平台条件**：
+
+| 类型 | 平台 | 说明 |
+|---|---|---|
+| `MacKeychainProvider` | `#[cfg(target_os = "macos")]` | Apple Keychain Services |
+| `WinKeychainProvider` | `#[cfg(target_os = "windows")]` | **当前只是类型骨架**，三个操作均返回 `HardwareError` |
+| `MockHardwareProvider` | 总是可用 | 测试与故障注入 |
+| `PlatformKeychainProvider` | 条件别名 | macOS→`MacKeychain`，Windows→`WinKeychain`，**其他平台→`Mock`** |
+
+⚠️ **两个坑**：
+
+1. `PlatformKeychainProvider` 在非 macOS/Windows 平台解析为 `MockHardwareProvider`，
+   而它的 `new` 签名是 `(provider_id: u8, name: &'static str)` ——
+   与 macOS/Windows 上的 `new(service_name)` **不同**。跨平台写死这个别名会编译失败。
+2. `MacKeychainProvider` 默认退化为**进程内模拟存储**（`keychain` feature 未启用时），
+   该 fallback **不跨进程持久化**。要让默认 `cargo test` 测到真实后端，
+   需 `--features keychain` —— 但那会弹系统授权框，且有测试**未加 cfg 门**，
+   可能写进开发者真实钥匙串。
 
 ```rust
-use sqlite_envelope_vault::{Vault, MacKeychainProvider, WinKeychainProvider, PlatformKeychainProvider};
+use sqlite_envelope_vault::{MockHardwareProvider, PlatformKeychainProvider, Vault};
 
-// 方式 A: 使用平台自适应的原生钥匙串
+// 平台自适应的原生钥匙串（非 macOS/Windows 上会是 Mock，签名不同，见上）
 let provider = PlatformKeychainProvider::new("com.mycompany.app.vault");
 let key_id = [0x77u8; 32];
 
-// 方式 B: 显式指定 macOS 或 Windows 提供商
-// let mac_provider = MacKeychainProvider::new("com.mycompany.app.vault");
-// let win_provider = WinKeychainProvider::new("MyApp.VaultCredentials");
+// 1. 绑定至硬件安全槽 (Slot 2)
+Vault::bind_hardware_provider(db_path, password, &provider, &key_id)?;
 
-// 1. 绑定金库至硬件安全槽位 (Slot 2)
-Vault::bind_hardware_provider(db_path, password, &provider, key_id)?;
-
-// 2. 日常运行: 无需输入主密码，直接通过硬件免密解锁
+// 2. 日常运行：免主密码解锁
 let conn = Vault::open_with_hardware_provider(db_path, &provider)?;
+drop(conn);
 
-// 3. 解绑硬件安全槽位 (自动从系统钥匙串安全存储中销毁密钥)
+// 3. 解绑（自动从系统钥匙串销毁密钥）
 Vault::unbind_hardware_provider(db_path, password, &provider)?;
 ```
 
 ## 项目结构
+
 ```text
 sqlite-envelope-vault/
 ├── Cargo.toml
 ├── README.md
-├── tests/
-│   └── vault_tests.rs       # 包含 CRUD、短读 Panic 防御、防篡改、故障注入等完整测试
+├── design.md                  # 本文档
+├── VERIFICATION.md            # 实际执行过的检查与真实结果
+├── HANDOFF.md                 # 交接入口
+├── docs/
+│   ├── decisions/
+│   │   └── 0001-journal-mode-memory.md
+│   └── wayfinder/
+│       ├── security-hardening.md      # 威胁模型与加固决策地图
+│       └── tickets/                   # 8 张决策票，全部已关闭
 ├── src/
-│   ├── lib.rs               # Crate 根导出
-│   ├── error.rs             # 强类型 VaultError 枚举 (涵盖硬件与密码学错误)
-│   ├── envelope.rs          # 4KB 物理信封头布局与 Argon2id / XChaCha20-Poly1305 编解码器
-│   ├── recovery.rs          # 工业级救灾码 (BIP-39 24 词助记词与 FileVault Base32 生成与自检)
-│   ├── bip39_words.rs       # BIP-39 官方英文 2048 词表数据
-│   ├── bip39_chinese_words.rs # BIP-39 官方简体中文 2048 字词表数据
-│   ├── hardware/            # 硬件安全提供商解耦子目录
-│   │   ├── mod.rs           # HardwareProvider Trait 与公共 Hex 工具
-│   │   ├── mac_keychain.rs  # MacKeychainProvider (Apple Keychain / Touch ID)
-│   │   ├── win_keychain.rs  # WinKeychainProvider (Windows 凭据管理器 / DPAPI)
-│   │   └── mock.rs          # MockHardwareProvider (自动化测试与故障注入)
-│   ├── vfs.rs               # 纯 Rust 自定义 VFS (切片 I/O、页码 AAD、内存 KeyStore)
-│   ├── vault.rs             # 高层人体工学 API (Vault::create, open, bind_hardware, etc.)
-│   └── main.rs              # 完整端到端测试与防御边界验证示例
+│   ├── lib.rs                 # Crate 根导出
+│   ├── error.rs               # 强类型 VaultError 枚举
+│   ├── envelope.rs            # 4KB 头部布局、Header/CredentialSlot/HardwareSlot 视图、
+│   │                          #   Argon2id / XChaCha20-Poly1305 编解码、A/B 轮换协议
+│   ├── vault.rs               # 高层 API（create / open / change_password / 硬件槽）
+│   ├── vfs.rs                 # 纯 Rust 自定义 VFS（窗口化 I/O、页码 AAD、KeyStore）
+│   ├── recovery.rs            # 救灾码：BIP-39 英文/中文 24 词、FileVault 短码
+│   ├── bip39_words.rs         # BIP-39 官方英文 2048 词表
+│   ├── bip39_chinese_words.rs # BIP-39 官方简体中文词表
+│   ├── hardware/
+│   │   ├── mod.rs             # HardwareProvider trait 与公共 Hex 工具
+│   │   ├── mac_keychain.rs    # MacKeychainProvider
+│   │   ├── win_keychain.rs    # WinKeychainProvider（骨架）
+│   │   └── mock.rs            # MockHardwareProvider
+│   ├── main.rs                # 端到端示例
+│   └── bin/
+│       └── sev.rs             # CLI：check（三层）/ ddl / query / create
+└── tests/
+    ├── vault_tests.rs              # API 与负向用例
+    ├── security_probe.rs           # 伴生文件泄漏与崩溃行为实测（8 场景）
+    ├── header_forgery_probe.rs     # 头部伪造拦截（含攻击可行性半断言）
+    ├── property_boundary.rs        # 畸形输入属性测试
+    └── sev_cli.rs                  # CLI 退出码与输出契约
 ```
 
 ## 物理文件布局规范
+
+> 本节是**唯一一份**布局规范。此前本文档曾把它逐字复制两遍（正文一遍、
+> 白皮书段一遍），已合并。
+
+### 代块布局
+
 ```text
+物理偏移 0 ~ 4095: 4KB 头部信封区 = 两个 2048 字节「代块」(Generation Block)
 
-物理偏移 0 ~ 4095: 4KB 独立头部信封区 (Header Envelope) = 两个 2048 字节"代块" (Generation Block)
-│
-│  代块 A 位于偏移 0，代块 B 位于偏移 2048；下列偏移一律相对块首。
-│  改密只重写"非活动"的那一块，因此耗时与数据库体积无关（常数时间）。
-│
+  代块 A 位于偏移 0，代块 B 位于偏移 2048；下列偏移一律相对块首。
+  改密只重写「非活动」的那一块，因此耗时与数据库体积无关（常数时间）。
+
 ├── [基础标识] (16B)
-│   ├── Magic: b"SEC_SQL4" (8B)
-│   ├── Version: 0x04 (1B)
-│   ├── Flags: 0x07 (1B) [Bit 0: 密码启用, Bit 1: 恢复码启用, Bit 2: 硬件槽启用]
+│   ├── Magic:      b"SEC_SQL4" (8B)
+│   ├── Version:    0x05 (1B)
+│   ├── Flags:      (1B) [Bit 0: 密码槽, Bit 1: 恢复槽, Bit 2: 硬件槽]
 │   ├── Generation: (4B, u32 小端) 本代序号，自 0 起单调递增
-│   └── Reserved: (2B)
+│   └── Reserved:   (2B)
 │
-├── [Slot 0: 日常密码槽] (128B)
-│   ├── Active: 0x01 (1B)
-│   ├── Salt: (16B)
-│   ├── XNonce: (24B)
-│   ├── Wrapped DEK: (48B: 32B DEK 密文 + 16B Poly1305 Tag)
-│   └── Reserved: (39B)
+│   ⚠ Flags 只供诊断显示，**从不参与控制流**。
+│     打开路径真正的门是各槽位自己的 Active 字节。
 │
-├── [Slot 1: 紧急恢复槽 (24 词助记词)] (128B)
-│   ├── Active: 0x01 (1B)
-│   ├── Salt: (16B)
-│   ├── XNonce: (24B)
-│   ├── Wrapped DEK: (48B)
-│   └── Reserved: (39B)
+├── [Slot 0: 日常密码槽] 占用 16..105 (89B)，保留区至 144
+│   ├── Active:      (1B) 0x01 = 启用
+│   ├── Salt:        (16B)
+│   ├── XNonce:      (24B)
+│   └── Wrapped DEK: (48B = 32B 密文 + 16B Poly1305 Tag)
 │
-├── [Slot 2: 硬件安全槽 (TPM 2.0 / Keychain / DPAPI)] (256B)
-│   ├── Active: 0x01 (1B)
-│   ├── Provider: (1B) [1=TPM2, 2=Keychain, 3=WinDPAPI, 4=SecureEnclave]
-│   ├── Key ID: (32B)
-│   ├── XNonce: (24B)
-│   ├── Wrapped DEK: (48B)
-│   └── Reserved: (150B)
+├── [Slot 1: 紧急恢复槽] 占用 144..233 (89B)，保留区至 272
+│   └── （字段同 Slot 0）
 │
-├── [块内填充区] (1488B, 块内偏移 528 ~ 2015) -> 全部填 0x00，留作未来扩展
+├── [Slot 2: 硬件安全槽] 占用 272..378 (106B)，保留区至 528
+│   ├── Active:      (1B)
+│   ├── Provider:    (1B) [1=TPM2, 2=AppleKeychain, 3=WinDPAPI, 4=SecureEnclave, 255=Custom]
+│   ├── Key ID:      (32B)
+│   ├── XNonce:      (24B)
+│   └── Wrapped DEK: (48B)
 │
-├── [块校验和] (32B, 块内偏移 2016 ~ 2047)
-│   └── SHA-256(本块偏移 0 ~ 2015)，不覆盖校验和字段自身
+├── [填充区] 528..1920 —— 每次轮换归零，避免上一代残留字节被带进新一代
 │
-├── [A/B 双代协议]
-│   ├── 读取: 逐块校验 Magic / Version / 校验和，在通过校验的块中取 Generation 最大者；
-│   │        两块都不可用时整库报错，绝不回退明文。
-│   ├── 建库: Generation 0 写入代块 A 并封上校验和；代块 B 保持全 0，因而必然被忽略。
-│   └── 改密: 解析出活动块 (Generation = G)，把 G+1 的新块整块就地写入另一块并 fsync。
-│            旧块全程不被触碰，写入量恒为 2048 字节，与库体积无关；
-│            掉电最多留下一个半写块，其校验和必然失配，读端自动丢弃并回落旧块。
+├── [generation 绑定] 1920..1978 (58B)
+│   ├── XNonce:      (24B) 随机
+│   └── 密文:        (34B = "SEV-GENBIND-V5" 标签 + 4B generation + 16B Tag)
+│                     以 **DEK** 为密钥做 XChaCha20-Poly1305
 │
-物理偏移 4096 ~ 结束: 逐页加密数据区
-├── Page 0 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 0)
-├── Page 1 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 1)
-└── ...
-
-版本说明: 格式版本由 0x03 升至 0x04，魔数由 b"SEC_SQL3" 改为 b"SEC_SQL4"。
-0x03 格式的金库从未以可工作状态发布过，因此不做向后兼容读取：旧文件会以
-InvalidMagic / NoValidHeaderBlock 明确报错，而不是被静默误读。
-
+├── [填充区] 1978..2016
+│
+└── [块校验和] 2016..2048 (32B)
+    └── SHA-256(本块偏移 0..2016)，不覆盖校验和字段自身
+        ⚠ 这是**无密钥**摘要 —— 它能发现半写与意外损坏，
+          但**不能**发现蓄意篡改。蓄意篡改由 generation 绑定拦。
 ```
 
+### 数据区
 
-## SQLite 全文搜索与信封加密架构白皮书
-
-本文档汇总了关于 SQLite 全文检索 (FTS5) 实现机理、加解密方案全景评估、以及基于 sqlite-vfs 的纯 Rust 单文件信封加密架构设计的完整技术论证与工程实现规范。
-
-目录
-
-SQLite 全文搜索 (FTS5) 实现原理虚拟表与影子表
-
-LSM-Tree 倒排索引与物理膨胀控制生命周期维护准则
-SQLite 数据文件加密生态对比
-
-方案全景: SEE vs SQLCipher vs S3MC vs 自定义 VFS
-S3MC 深度分析: 为什么无法原生支持信封加密?
-信封加密 (Envelope Encryption) 核心理论
-
-DEK 与 KEK 的本质区别与分工多槽位体系
-KEK 与 KEK_rec 的冗余设计秒级改密与抗断电崩溃原理
-单文件 4KB 头部信封与物理对齐设计
-
-硬件安全 (TPM 2.0 / Keychain) 预留与灾备折中
-纯 Rust sqlite-vfs 实现详解
-
-VFS 映射数学公式
-页面防对调攻击 (AAD 绑定页码)
-工程运行与验证指南
-1. SQLite 全文搜索 (FTS5) 实现原理
-
-虚拟表与影子表
-
-SQLite 全文检索不是在 B-Tree 内部做的，而是通过虚拟表模块挂载。当你声明：
-
-CREATE VIRTUAL TABLE posts_fts USING fts5(title, content);
-
-
-物理文件布局规范
-
-text
-物理偏移 0 ~ 4095: 4KB 独立头部信封区 (Header Envelope) = 两个 2048 字节"代块" (Generation Block)
-│
-│  代块 A 位于偏移 0，代块 B 位于偏移 2048；下列偏移一律相对块首。
-│  改密只重写"非活动"的那一块，因此耗时与数据库体积无关（常数时间）。
-│
-├── [基础标识] (16B)
-│   ├── Magic: b"SEC_SQL4" (8B)
-│   ├── Version: 0x04 (1B)
-│   ├── Flags: 0x07 (1B) [Bit 0: 密码启用, Bit 1: 恢复码启用, Bit 2: 硬件槽启用]
-│   ├── Generation: (4B, u32 小端) 本代序号，自 0 起单调递增
-│   └── Reserved: (2B)
-│
-├── [Slot 0: 日常密码槽] (128B)
-│   ├── Active: 0x01 (1B)
-│   ├── Salt: (16B)
-│   ├── XNonce: (24B)
-│   ├── Wrapped DEK: (48B: 32B DEK 密文 + 16B Poly1305 Tag)
-│   └── Reserved: (39B)
-│
-├── [Slot 1: 紧急恢复槽 (24 词助记词)] (128B)
-│   ├── Active: 0x01 (1B)
-│   ├── Salt: (16B)
-│   ├── XNonce: (24B)
-│   ├── Wrapped DEK: (48B)
-│   └── Reserved: (39B)
-│
-├── [Slot 2: 硬件安全槽 (TPM 2.0 / Keychain / DPAPI)] (256B)
-│   ├── Active: 0x01 (1B)
-│   ├── Provider: (1B) [1=TPM2, 2=Keychain, 3=WinDPAPI, 4=SecureEnclave]
-│   ├── Key ID: (32B)
-│   ├── XNonce: (24B)
-│   ├── Wrapped DEK: (48B)
-│   └── Reserved: (150B)
-│
-├── [块内填充区] (1488B, 块内偏移 528 ~ 2015) -> 全部填 0x00，留作未来扩展
-│
-├── [块校验和] (32B, 块内偏移 2016 ~ 2047)
-│   └── SHA-256(本块偏移 0 ~ 2015)，不覆盖校验和字段自身
-│
-├── [A/B 双代协议]
-│   ├── 读取: 逐块校验 Magic / Version / 校验和，在通过校验的块中取 Generation 最大者；
-│   │        两块都不可用时整库报错，绝不回退明文。
-│   ├── 建库: Generation 0 写入代块 A 并封上校验和；代块 B 保持全 0，因而必然被忽略。
-│   └── 改密: 解析出活动块 (Generation = G)，把 G+1 的新块整块就地写入另一块并 fsync。
-│            旧块全程不被触碰，写入量恒为 2048 字节，与库体积无关；
-│            掉电最多留下一个半写块，其校验和必然失配，读端自动丢弃并回落旧块。
-│
+```text
 物理偏移 4096 ~ 结束: 逐页加密数据区
-├── Page 0 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 0)
-├── Page 1 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag (AAD = Page 1)
+
+SQLite 以为页是 4096 字节，实际每页落盘 4136 字节：
+
+├── Page 0 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag   (AAD = Page 0)
+├── Page 1 [4136B]: 4096B 密文 + 24B XNonce + 16B Poly1305 Tag   (AAD = Page 1)
 └── ...
 
-版本说明: 格式版本由 0x03 升至 0x04，魔数由 b"SEC_SQL3" 改为 b"SEC_SQL4"。
-0x03 格式的金库从未以可工作状态发布过，因此不做向后兼容读取：旧文件会以
-InvalidMagic / NoValidHeaderBlock 明确报错，而不是被静默误读。
-SQLite 全文搜索与信封加密架构白皮书
+物理页大小 = 4096 + 24 + 16 = 4136 字节
+```
 
-本文档汇总了关于 SQLite 全文检索 (FTS5) 实现机理、加解密方案全景评估、以及基于 sqlite-vfs 的纯 Rust 单文件信封加密架构设计的完整技术论证与工程实现规范。
+### 版本历史
 
-目录
+| 版本 | 魔数 | 说明 |
+|---|---|---|
+| `0x03` | `SEC_SQL3` | 从未以可工作状态发布 |
+| `0x04` | `SEC_SQL4` | A/B 双代头部 |
+| **`0x05`** | `SEC_SQL4` | **当前**。新增 generation 绑定；`VERSION` 变更使 v4 文件被明确拒绝 |
 
-SQLite 全文搜索 (FTS5) 实现原理虚拟表与影子表
+**不做向后兼容**：本模块处于开发阶段、无真实用户数据，因此不写迁移路径。
+旧版本文件会以 `UnsupportedVersion` 明确报错。
 
-LSM-Tree 倒排索引与物理膨胀控制生命周期维护准则
-SQLite 数据文件加密生态对比
+`resolve_active` 在两块都不可用时，若曾见版本不匹配则**优先报 `UnsupportedVersion`**
+而非笼统的 `NoValidHeaderBlock` —— 用户需要据此判断「升级能救数据」还是「只能重建」，
+这两条路的操作完全相反。
 
-方案全景: SEE vs SQLCipher vs S3MC vs 自定义 VFS
-S3MC 深度分析: 为什么无法原生支持信封加密?
-信封加密 (Envelope Encryption) 核心理论
+## 加密机理
 
-DEK 与 KEK 的本质区别与分工多槽位体系
-KEK 与 KEK_rec 的冗余设计秒级改密与抗断电崩溃原理
-单文件 4KB 头部信封与物理对齐设计
+### DEK 与 KEK 的分工
 
-硬件安全 (TPM 2.0 / Keychain) 预留与灾备折中
-纯 Rust sqlite-vfs 实现详解
+```
+口令 / 救灾码 / 硬件密钥
+        │
+        │  Argon2id(64 MiB, 3 轮, 4 通道)   ← 仅 Slot 0/1；Slot 2 的 KEK 由硬件直接给出
+        ▼
+      KEK (32B, Key Encryption Key)
+        │
+        │  XChaCha20-Poly1305 包裹
+        ▼
+      DEK (32B, Data Encryption Key)  ← CSPRNG 随机生成，全库唯一，终身不变
+        │
+        │  XChaCha20-Poly1305 逐页加密
+        ▼
+     SQLite 数据页
+```
 
-VFS 映射数学公式
-页面防对调攻击 (AAD 绑定页码)
-工程运行与验证指南
-1. SQLite 全文搜索 (FTS5) 实现原理
+- **DEK**：金库大门的物理锁芯。32 字节 CSPRNG 随机值，**终身不变**，直接加解密所有数据页。
+- **KEK**：保险箱钥匙盒的钥匙。由凭据 + Salt 经 Argon2id 动态派生，**仅负责解开 DEK 密文**，用完即零化。
 
-虚拟表与影子表
+**三个槽位包裹的是同一把 DEK** —— 这是 O(1) 改密的根本原因：改密只重新包裹一次，
+DEK 不动，所以数据区一个字节都不用改。
 
-SQLite 全文检索不是在 B-Tree 内部做的，而是通过虚拟表模块挂载。当你声明：
+### 多槽位并存
 
-sql
-CREATE VIRTUAL TABLE posts_fts USING fts5(title, content);
-SQLite 底层会自动创建若干物理影子表 (Shadow Tables)：
-
-%_data: 存放分段倒排索引 (Segments)。
-%_idx: 二级索引，快速定位词项在 %_data 中的位置。
-%_config: 存放分词器配置与 automerge 参数。
-%_docsize: 记录各文档各字段长度，用于 BM25 相关度评分。
-LSM-Tree 倒排索引与物理膨胀控制
-
-追加写段与合并：每次增删改，FTS5 采用类 LSM-Tree 的追加段策略，定期或根据 automerge 阈值 (默认通常为 4) 将小段归并为大段。
-外部内容表 (External Content Table)：默认 FTS 会冗余存一份正文，导致空间翻 2~3 倍。使用外部内容表可只存倒排索引：sql CREATE VIRTUAL TABLE articles_fts USING fts5(title, content, content='articles', content_rowid='id');
-降级粒度：设置 detail=column (只记录列级出现，不记录具体单词偏移)，可节约 ~50% 索引体积。
-生命周期维护准则
-
-建库阶段：建表前执行 PRAGMA auto_vacuum = INCREMENTAL;
-低峰期维护：sql INSERT INTO articles_fts(articles_fts) VALUES('optimize'); -- 合并 FTS 碎片段 PRAGMA incremental_vacuum(500); -- 归还空闲页给系统
-退出阶段：在关闭连接前执行 PRAGMA optimize; (更新普通表和索引的统计信息)。
-2. SQLite 数据文件加密生态对比
-
-方案全景: SEE vs SQLCipher vs S3MC vs 自定义 VFS
-
-方案	拦截层级	核心算法与机制	优缺点
-SQLite SEE	Pager Codec	RC4 / AES-128 / AES-256	官方出品但商业闭源 ($2000+)
-SQLCipher	Pager Codec	AES-256-CBC + HMAC-SHA512 + PBKDF2	工业事实标准；但仍用 CBC 模式，PBKDF2 易被 GPU 暴破
-SQLite3MultipleCiphers (S3MC)	Pager Codec	ChaCha20-Poly1305 / AES-GCM + Argon2id	功能最强、算法最现代；但 C 源码庞大(30万行)，改密需全量重写
-纯 Rust 自定义 VFS (sqlite_vfs + RustCrypto)	OS VFS 驱动层	自定义 4KB 信封 + Argon2id + ChaCha20-Poly1305	加密层 100% 纯 Rust（SQLite 引擎本体经 `rusqlite` 的 `bundled` 特性编译 C 源码，并非无 C 依赖）；支持单文件信封与秒级改密；不支持原生 WAL
-S3MC 深度分析：为什么无法原生支持信封加密？
-
-格式硬编码：S3MC / SQLCipher 的 Page 1 头部固定只留出 16 字节放 Salt，第 17 字节直接就是密文，容不下多槽位信封数据。
-改密机制为 rekey：S3MC 修改密码必须遍历整库几万个 Page 进行解密和重新加密。若中途断电，数据库面临毁灭性损坏。
-3. 信封加密 (Envelope Encryption) 核心理论
-
-DEK 与 KEK 的本质区别与分工
-
-DEK (Data Encryption Key, 数据加密密钥)：
-
-角色：金库大门的物理锁芯。
-特征：32 字节 CSPRNG 生成的高强度纯随机二进制数。
-生命周期：终身不变。直接负责加解密所有数据页，密文包裹形式存在文件头信封区。
-KEK (Key Encryption Key, 密钥加密密钥)：
-
-角色：保险箱钥匙盒的钥匙。
-特征：由用户密码 + Salt 经 Argon2id (内存硬算法) 动态派生。
-生命周期：临时驻留内存。仅负责解密 DEK 密文，解出后立即零化 (Zeroize)。
-多槽位体系：KEK 与 KEK_rec 的冗余设计
-
-文件头中保存了两份由不同 KEK 独立加密同一份 DEK 的包裹：
-
-text
+```text
             ┌─ 用户主密码 ─ (Argon2id) ─> KEK_pass ─> 解密 [Slot 0 包裹] ─┐
-[终身不变的唯一 DEK] ─┤                                                      ├─> 解出 DEK ─> 加解密所有数据页
-            └─ 24 词恢复码 ─ (Argon2id) ─> KEK_rec  ─> 解密 [Slot 1 包裹] ─┘
-秒级改密与抗断电崩溃原理
+[终身不变的唯一 DEK] ─┤                                                    ├─> 解出 DEK ─> 逐页加解密
+            ├─ 24 词恢复码 ─ (Argon2id) ─> KEK_rec  ─> 解密 [Slot 1 包裹] ─┤
+            └─ 硬件密钥 ─────────────────> KEK_hw   ─> 解密 [Slot 2 包裹] ─┘
+```
 
-改密操作：只需用新密码计算新的 KEK_new，重新加密 DEK，就地覆写 Slot 0 的几十个字节。
-性能与安全：无论数据库 100MB 还是 50GB，改密耗时 < 1 毫秒；海量数据页完全不动，改密中途断电绝不坏库。
-4. 单文件 4KB 头部信封与物理对齐设计
+**硬件死锁模式**（可选配置）：禁用 Slot 0，密钥由密码与硬件私钥强绑定。
+离开本机即便知道密码也打不开，此时离线救灾码是主板烧毁时的唯一救命稻草。
 
-磁盘扇区 4K 对齐
+### O(1) 改密与抗断电
 
-现代 SSD 和操作系统文件系统以 4096 字节为最小块。将信封固定设定为 4096 字节，保证后续所有 SQLite 数据页读写均精确对齐物理硬件扇区，性能损耗为零。
+改密只需：用新凭据算新 KEK → 重新包裹 DEK → 走 A/B 双代协议写入非活动块。
 
-硬件安全 (TPM 2.0 / Keychain) 预留与灾备折中
+无论库是 100 MB 还是 50 GB，写入量恒为 **2048 字节**。这条性质由
+`envelope.rs` 的 `rotate_header_writes_exactly_one_block_regardless_of_file_size`
+测试守住，且该测试现在走**公开接口** `Envelope::rotate_header`。
 
-双槽并存 (便携模式)：Slot 0 (密码) 与 Slot 1 (硬件/恢复码) 为“或”关系。电脑主板损坏时，可直接拷走文件用密码或纸质恢复码解锁。
-硬件死锁模式：Slot 0 禁用，密钥由密码与 TPM 私钥强 Hash 绑定。离开本机即便知道密码也打不开，但必须用离线 24 词恢复码作为主板烧毁时的唯一救命稻草。
-5. 纯 Rust sqlite-vfs 实现详解
+### 4K 扇区对齐
 
-VFS 映射数学公式
+现代 SSD 与文件系统以 4096 字节为最小块。信封固定 4096 字节，
+使后续所有数据页读写对齐物理扇区。
 
-SQLite 引擎发起 4096 字节倍数的逻辑请求：
-$$ \text{page_index} = \frac{\text{sqlite_offset}}{4096} $$
+## VFS 映射与页面认证
 
-物理磁盘实际寻址：
-$$ \text{physical_offset} = 4096 + \text{page_index} \times 4136 $$ (其中每个物理页包含：4096 字节密文 + 24 字节 Nonce + 16 字节 Poly1305 Tag = 4136 字节)
+### 映射数学
 
-页面防对调攻击 (AAD 绑定页码)
+SQLite 发起 4096 字节倍数的逻辑请求：
 
-在 ChaCha20-Poly1305 AEAD 加密时，传入附加认证数据：$$ \text{AAD} = \text{page_index (u32 大端序)} $$
-若攻击者物理调换 Page 2 与 Page 5 的位置，由于解密时传入的页码与加密时的 AAD 不符，解密会 100% 熔断报错 (InvalidData)，彻底免疫页面对调与重放攻击。
+```
+page_index      = sqlite_offset / 4096
+physical_offset = 4096 + page_index × 4136
+```
 
-建库：自动生成 DEK，同时写入 Slot 0 (密码) 和 Slot 1 (恢复码)，硬件 Slot 2 预留置空。
-读写：挂载 sec-vfs，成功创建数据表并写入绝密便签。
-改密：将密码从 User@Secret#2026 变更为 NewPassword#8888，耗时 < 1ms，只更新 Slot 0。
-新密码验证：成功使用新密码解密并读取便签。
-恢复码验证：使用 24 词恢复助记词解开 Slot 1，解出的 DEK 与日常密码解出的完全一致。
+其中 `4136 = 4096 密文 + 24 Nonce + 16 Tag`。
+
+> 本节此前误写为 4124，已按算术更正。
+
+### AAD 绑定页号
+
+加密时把页号作为附加认证数据：
+
+```
+AAD = page_index (u32 大端序)
+```
+
+密文本身不含位置信息。若 AAD 与页号无关，攻击者把第 3 页的物理块整块搬到第 7 页，
+解密仍会通过验签 —— B-Tree 结构会被静默错接。绑定页号后，搬动必然验签失败。
+
+**字节序是硬要求**：AAD 内的整型必须显式规定字节序。SQLCipher 2.0.0–2.0.6 曾因把
+native 字节序的页号喂进 MAC 而导致跨大小端平台校验不一致，为此背了三个版本的兼容包袱。
+本库全仓无 `to_ne_bytes`。
+
+## 完整性保证与它的边界
+
+这一节是本文档最重要的部分，因为它划清了**承诺与不承诺**。
+
+### 防得住
+
+| 攻击 | 机制 |
+|---|---|
+| 物理调换页面 | 逐页 Poly1305 tag + AAD 绑页号 |
+| 篡改单页内容 | 逐页 Poly1305 tag |
+| **伪造头部 generation**（改 generation + 重算无密钥校验和） | **generation 绑定**（DEK 认证） |
+| 口令错误 / 数据损坏 | DEK 解封验签失败 |
+| 数据区被摧毁后继续写入 | `DataRegionDestroyed` fail-closed |
+| 半写块（掉电） | 块校验和失配 → 自动丢弃并回落旧块 |
+
+### 防不住（明确不承诺）
+
+| 攻击 | 为什么防不住 |
+|---|---|
+| **把新一代块整个写坏** | 旧块自身自洽，校验和与 generation 绑定都通过 → 静默降级。崩溃残骸与攻击破坏在文件里**无法区分**，这是 A/B 双代设计的固有性质 |
+| **文件级回滚** | 攻击者手里若有完整旧副本，副本自身自洽。防它需要文件外状态，与「无伴生文件」硬约束冲突 |
+| **页级回滚 / 重放** | AAD 只绑页号，不含代际或单调计数器。且页重放是文件级回滚的**真子集**，性价比不成立 |
+
+决策依据见[安全加固地图](docs/wayfinder/security-hardening.md)的票 01 与票 05。
+外部佐证：SQLCipher 的页级 MAC 输入集合是 {页密文+IV, 页号}，这三者在任一页的
+任意历史版本上都自洽 —— **它也没解决防回滚**。
+
+### 关于「零 Panic」
+
+本文档此前声称 VFS「零 Panic」。该说法**过强**：一次静态清点在 `src/` 中找出
+43 个 panic 面，其中 1 个真能触发（`sev` 无上限整文件读入导致分配失败 abort，
+已修）。非测试代码现存 2 处 `unwrap()/expect()`，均有显式守卫。
+全仓无 `unsafe`，所以内存安全不是风险来源；风险是 panic 与静默误判。
+
+## SQLite 数据文件加密生态对比
+
+| 方案 | 拦截层级 | 核心算法 | 评价 |
+|---|---|---|---|
+| SQLite SEE | Pager Codec | RC4 / AES-128 / AES-256 | 官方出品但商业闭源。**官方推荐的 AES-256-OFB 变体不带任何认证** |
+| SQLCipher | Pager Codec | AES-256-CBC + HMAC-SHA512 + PBKDF2 | 工业事实标准；页级 MAC 绑页号，但用 CBC 且 PBKDF2 弱于 Argon2id |
+| S3MC | Pager Codec | ChaCha20-Poly1305 / AES-GCM + Argon2id | 算法最现代；但 C 源码庞大，改密需全量重写 |
+| **本库** | OS VFS 驱动层 | 自定义 4KB 信封 + Argon2id + XChaCha20-Poly1305 | 加密层纯 Rust；单文件信封 + O(1) 改密；不支持原生 WAL |
+
+### 为什么不用 Pager Codec 方案
+
+- **格式硬编码**：S3MC / SQLCipher 的 Page 1 头部固定只留 16 字节放 Salt，
+  第 17 字节直接是密文，容不下多槽位信封数据。
+- **改密机制是 rekey**：改密必须遍历整库重新加解密。中途断电面临毁灭性损坏。
+
+> 生态对比数据来自 2026-12-11 的一次调研（见安全加固地图票 02）。
+> 其中 SQLCipher 的 MAC 输入集合与「不防回滚」结论有**一手源码**支撑；
+> SEE 与 S3MC 的描述来自官方文档，未逐字二次核对。

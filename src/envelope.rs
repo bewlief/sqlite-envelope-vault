@@ -63,7 +63,8 @@ pub const NONCE_SIZE: usize = 24;
 pub const TAG_SIZE: usize = 16;
 /// 物理页大小：4096 密文 + 24 Nonce + 16 Tag = 4136 字节。
 ///
-/// 注意 design.md 的公式段误写为 4124，此处以算术正确的 4136 为准。
+/// 这个值曾在本仓库的文档里被误写为 4124（算术错误），现已在 design.md 更正。
+/// 以本常量为唯一事实来源：`4096 + 24 + 16`。
 pub const PHYSICAL_PAGE_SIZE: u64 = LOGICAL_PAGE_SIZE + (NONCE_SIZE + TAG_SIZE) as u64;
 
 /// 文件魔数。
