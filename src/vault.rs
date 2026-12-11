@@ -484,8 +484,8 @@ mod tests {
     #[test]
     fn mutate_paths_currently_bypass_the_data_region_check() {
         let path = temp_path("mutate-gap");
-        let conn =
-            Vault::create(&path, "a-strong-enough-password", "recovery-key-9013").expect("建库失败");
+        let conn = Vault::create(&path, "a-strong-enough-password", "recovery-key-9013")
+            .expect("建库失败");
         drop(conn);
         Vault::forget(&path).ok();
 
@@ -506,7 +506,11 @@ mod tests {
         );
 
         // 但变更路径不会 —— 这就是缺口。
-        let changed = Vault::change_password(&path, "a-strong-enough-password", "another-strong-password-2");
+        let changed = Vault::change_password(
+            &path,
+            "a-strong-enough-password",
+            "another-strong-password-2",
+        );
         assert!(
             changed.is_ok(),
             "当前行为：改密在数据区被摧毁的库上仍然成功（缺口，非期望行为）。实际: {changed:?}"
