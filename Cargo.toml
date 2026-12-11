@@ -7,11 +7,17 @@ edition = "2021"
 name = "sqlite_envelope_vault"
 path = "src/lib.rs"
 
-[[bin]]
-name = "sqlite-envelope-vault"
-path = "src/main.rs"
-
-# 信封加密数据库的命令行查看工具
+# 唯一的 bin：信封加密数据库的命令行工具。
+#
+# 2026-12-11 之前这里还有第二个 [[bin]]，名字占用包名 `sqlite-envelope-vault`、
+# 指向 `src/main.rs`，而那是一个**硬编码口令的端到端演示程序**。已移到
+# `examples/demo.rs`（Cargo 自动发现，无需在此声明）。移走的理由：
+#   - `[[bin]]` 的语义是「要交付的可执行文件」，演示程序不是；
+#   - 它占着包名，`cargo install` 装出来的命令名会让人以为拿到了工具；
+#   - 一个加密库的默认二进制里摆着明文口令常量，是不必要的坏示范；
+#   - 两个 bin 且未设 `default-run`，实测 `cargo run` 直接报错，
+#     连「包名的 bin 能默认跑起来」都不成立。
+# 现在 `sev` 是唯一 bin，`cargo run` 无需参数即运行它。
 [[bin]]
 name = "sev"
 path = "src/bin/sev.rs"

@@ -190,11 +190,12 @@ sqlite-envelope-vault/
 │   │   ├── mac_keychain.rs    # MacKeychainProvider
 │   │   ├── win_keychain.rs    # WinKeychainProvider（骨架）
 │   │   └── mock.rs            # MockHardwareProvider
-│   ├── main.rs                # 端到端示例
 │   └── bin/
-│       ├── sev.rs             # CLI：check（三层诊断）/ create / query
+│       ├── sev.rs             # CLI：check（三层诊断）/ create / query —— 唯一的 bin
 │       └── sev/
 │           └── output.rs      # -output 的 CSV / JSON 序列化
+├── examples/
+│   └── demo.rs                # 端到端示例（cargo run --example demo）
 └── tests/
     ├── vault_tests.rs              # API 与负向用例
     ├── security_probe.rs           # 伴生文件泄漏与崩溃行为实测（8 场景）

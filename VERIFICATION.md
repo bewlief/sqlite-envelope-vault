@@ -78,24 +78,59 @@ breaking change，需单独排期。
 
 ## 五、质量门禁（已执行）
 
-2026-12-11 实测，**两种 feature 配置都跑**：
+**门禁的定义在 `scripts/check.sh`，不在本文档。** 本节只是某次运行的记录。
 
 ```
-cargo fmt --check                                      clean
-cargo clippy --all-targets -- -D warnings               0 errors（回退配置）
-cargo clippy --all-targets --all-features -D warnings   0 errors（原生配置）
-cargo doc --no-deps                                     0 warnings（断链检查）
-cargo test                                              137 passed / 0 failed
-cargo test --all-features                               137 passed / 0 failed
-cargo run --bin sqlite-envelope-vault                   8 步端到端演示通过（exit 0）
+bash scripts/check.sh          # 快档：fmt + clippy×2 + doc，实测约 1 秒
+bash scripts/check.sh --full   # 全档：加 test×2 + 两个 bin 冒烟，2-4 分钟
+bash scripts/check.sh --list   # 只看各档包含哪些检查，不执行
 ```
 
-分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe
-+ 6 sev CLI 基线 + 18 sev CLI 契约 + 16 sev CLI 输出 + 13 vault_tests。
+**为什么改成这样**：此前本节与 HANDOFF 开头**各自复述**一遍命令清单，
+而没有任何东西执行它。两个后果都已经发生：
 
-> 此前这里记的是「63 lib + 13 集成」，那是安全加固与 sev CLI 重构之前的数字。
-> `--all-features` 此前**既红又没人跑**：5 处 clippy 错误 + 1 条测试失败，
-> 两者都已修，见第七节。
+1. `cargo doc` 不在那两份清单里，于是两处 rustdoc 断链一直留着没人发现
+   （见下）；
+2. 手维护的数字反复腐烂 —— 本节此前记的是「63 lib + 13 集成」，
+   而当时实际已是 137。
+
+现在命令与结果都由脚本产出。文档只记**日期与那一次的输出**，不再充当权威清单。
+
+### 2026-12-11 全档运行记录
+
+`bash scripts/check.sh --full` 的**原样输出**（不手工排版，脚本打什么就记什么）：
+
+```
+[INFO] 全档门禁（仓库根：/Users/xjming/xcodes/rustc/sqlite-envelope-vault）
+PASS  cargo fmt --check
+PASS  cargo clippy （默认配置） -D warnings
+PASS  cargo clippy （--all-features） -D warnings
+PASS  cargo doc --no-deps（0 warning）
+PASS  cargo test （默认配置）（137 passed / 0 failed）
+PASS  cargo test （--all-features）（137 passed / 0 failed）
+PASS  cargo run --example demo（端到端演示）
+PASS  cargo run --bin sev -- -help（契约要求退出 0）
+
+门禁通过。
+```
+
+> 这一行记录是在把演示程序从 `[[bin]]` 移到 `examples/demo.rs` **之后**跑的。
+> 移动之前它是 `cargo run --bin sqlite-envelope-vault`，且占着包名 —— 
+> 见 `examples/demo.rs` 的模块文档与 `Cargo.toml` 的注释。
+>
+> 同一次移动还带来一个可观察的改善：`cargo run` 不带参数**不再报错**。
+> 移动前有两个 `[[bin]]` 且未设 `default-run`，实测报
+> `could not determine which binary to run`；现在 `sev` 是唯一 bin，
+> `cargo run` 直接运行它。
+
+> 这份分解（69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe
+> + 6 sev CLI 基线 + 18 sev CLI 契约 + 16 sev CLI 输出 + 13 vault_tests）
+> **已从本节删除**：脚本只输出每个配置的总数，按文件分解是 `ls tests/`
+> 加跑一次 `cargo test` 就能看到的便宜查询，把它抄进散文里只会腐烂。
+> 上面那行数字属于**这一天的记录**，不代表当前值。
+>
+> `--all-features` 在 2026-12-11 之前**既红又没人跑**：5 处 clippy 错误
+> + 1 条测试失败，两者都已修，见第七节。
 
 ### 为什么 `cargo doc` 也在门禁里
 

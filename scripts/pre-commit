@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+#
+# pre-commit —— git 提交前钩子，跑 scripts/check.sh 的快档。
+#
+# 为什么 hook 体放在版本库里、而 .git/hooks/ 只放符号链接：
+#   .git/hooks/ 不被 git 跟踪。若把逻辑直接写进 .git/hooks/pre-commit，
+#   换机器或重新 clone 就没了，且没人知道该怎么装回来。所以逻辑进版本库，
+#   .git/hooks/pre-commit 只是一个指向这里的链接。
+#
+# 安装（重新 clone 或换机器后需要跑一次）：
+#   ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
+#
+# 卸载：
+#   rm -f .git/hooks/pre-commit
+#
+# 跑哪一档、为什么：
+#   快档（fmt + clippy×2 + doc，实测约 1 秒）。全档要 2-4 分钟，
+#   慢到会被 --no-verify 绕过 —— 一个被绕过的钩子比没有钩子更糟，
+#   因为它给人「已经查过了」的错觉。全档留给工单关闭时显式调用：
+#     bash scripts/check.sh --full
+#
+# 最低要求：Bash 3.2（macOS 自带版本）。依赖：cargo、git。
+#
+# 退出码（git 钩子约定）：
+#   0   允许提交
+#   1   阻止提交（有检查未通过）
+
+set -Eeuo pipefail
+
+readonly SCRIPT_NAME="pre-commit"
+
+readonly EXIT_ALLOW=0
+readonly EXIT_BLOCK=1
+
+# 不假设 git 把 cwd 设在哪里：仓库根由 git 自己报，比推断路可靠。
+resolve_repo_root() {
+    local root
+    if ! root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+        printf '[ERROR] %s: 不在 git 仓库内，无法定位仓库根。\n' \
+            "${SCRIPT_NAME}" >&2
+        exit "${EXIT_BLOCK}"
+    fi
+    printf '%s\n' "${root}"
+}
+
+main() {
+    local repo_root
+    repo_root="$(resolve_repo_root)"
+
+    local check_script="${repo_root}/scripts/check.sh"
+    if [[ ! -f "${check_script}" ]]; then
+        printf '[ERROR] %s: 找不到 %s。\n' "${SCRIPT_NAME}" "${check_script}" >&2
+        printf '        钩子与脚本不同步；请检查仓库内容。\n' >&2
+        exit "${EXIT_BLOCK}"
+    fi
+
+    # 快档失败时把 check.sh 的汇总原样透出，这里不重复判断逻辑。
+    if (cd -- "${repo_root}" && bash scripts/check.sh); then
+        exit "${EXIT_ALLOW}"
+    fi
+
+    printf '\n' >&2
+    printf '提交被阻止：快档门禁未通过（见上方 FAIL 行）。\n' >&2
+    printf '\n' >&2
+    printf '修好后重新提交。若确需跳过本次检查：\n' >&2
+    printf '  git commit --no-verify\n' >&2
+    printf '\n' >&2
+    printf '但跳过前请知道：本仓库此前正是因为没有钩子，\n' >&2
+    printf '让两处 rustdoc 断链一直留在库里没人发现。\n' >&2
+    printf '\n' >&2
+    printf '工单关闭前需要跑全档（含 test×2 与两个 bin 冒烟）：\n' >&2
+    printf '  bash scripts/check.sh --full\n' >&2
+
+    exit "${EXIT_BLOCK}"
+}
+
+main "$@"

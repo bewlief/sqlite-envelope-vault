@@ -1,7 +1,25 @@
 //! 端到端示例：创建金库 → 写入 → 关闭 → 用密码读回 → 改密 → 用新密码读回
 //! → 用救灾码读回 → 硬件槽位绑定与免密打开 → 校验磁盘上不存在明文。
 //!
-//! 运行：`cargo run --bin sqlite-envelope-vault`
+//! 运行：`cargo run --example demo`
+//!
+//! # 为什么在 `examples/` 而不是 `[[bin]]`
+//!
+//! 2026-12-11 之前它是 `src/main.rs`，被 `Cargo.toml` 声明为名为
+//! `sqlite-envelope-vault` 的 `[[bin]]` —— 占着**包自己的名字**。那是错的：
+//!
+//! - `[[bin]]` 的语义是「要交付的可执行文件」，而这是一个演示程序；
+//! - `cargo install sqlite-envelope-vault` 会把它装成包名命令，
+//!   让人以为拿到了工具，实际拿到的是硬编码口令的演示；
+//! - 一个加密库的默认二进制里摆着明文口令常量，是不必要的坏示范；
+//! - 两个 bin 且未设 `default-run`，实测 `cargo run` 直接报错要求 `--bin`，
+//!   连「包名的 bin 能默认跑起来」都不成立。
+//!
+//! 放进 `examples/` 之后：Cargo 自动发现，`cargo install` 不会带走它，
+//! 而 `cargo test` 仍会编译它（示例参与测试构建），所以它作为端到端冒烟
+//! 测试的价值一点没丢 —— `scripts/check.sh --full` 就是靠它。
+//!
+//! 下面的明文口令常量是**演示所需**，不是可照抄的做法。
 
 use std::fmt;
 use std::path::Path;

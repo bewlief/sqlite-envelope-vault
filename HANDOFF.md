@@ -15,31 +15,36 @@
 工作区干净。**本仓库未配置任何远端**（`git remote -v` 为空，`.git/config`
 只有 `core.*` 六行），所以「推送」需要先 `git remote add`。
 
-质量门禁（2026-12-11 实际运行，**两种 feature 配置都跑**）：
+## 质量门禁：跑脚本，不要照着本文档手敲命令
 
 ```
-cargo fmt --check                                     clean
-cargo clippy --all-targets -- -D warnings             0 errors  （回退配置）
-cargo clippy --all-targets --all-features -D warnings 0 errors  （原生配置）
-cargo doc --no-deps                                   0 warnings（断链检查）
-cargo test                                            137 passed / 0 failed
-cargo test --all-features                             137 passed / 0 failed
+bash scripts/check.sh          # 快档：fmt + clippy×2 + doc，实测约 1 秒
+bash scripts/check.sh --full   # 全档：加 test×2 + 两个 bin 冒烟，2-4 分钟
 ```
 
-> **`cargo doc --no-deps` 是 2026-12-11 新加入门禁的一项，不要当冗余项删掉。**
-> 加它时当场发现两处既有的 `broken_intra_doc_links`（`envelope.rs` 的
-> `Self::resolve_block` 作用域错误、`hardware/mod.rs` 的 cfg 伪影），两处已修，
-> 但**它们此前一直没人发现，原因就是这个检查不在门禁里**。
->
-> `clippy -D warnings` **不覆盖**这一项：`broken_intra_doc_links` 是 rustdoc
-> lint，不在 clippy 的检查范围内。详见 VERIFICATION.md 第五节。
+**门禁的定义在 `scripts/check.sh`，本文档不再复述命令清单。**
+2026-12-11 之前的写法是本文档与 VERIFICATION.md 各自抄一遍命令，
+而没有任何东西执行它 —— 后果是 `cargo doc` 漏在清单外，两处 rustdoc 断链
+一直留在库里没人发现，手维护的测试数字也反复腐烂。
 
-**两种 feature 配置的门禁现在全绿。** 这在 2026-12-11 之前不是：
-`--all-features` 当时既有 5 处 clippy 错误（已修，见「首要事项」），
-又有 1 条测试失败（已修，见缺口 1 与 1b）。
+`scripts/pre-commit` 是提交前钩子的**本体**（在版本库里）。安装：
 
-分解：69 lib + 4 头部伪造探针 + 3 属性测试 + 8 security_probe + 6 sev CLI 基线
-+ 18 sev CLI 契约 + 16 sev CLI 输出 + 13 vault_tests。
+```
+ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
+```
+
+它只跑快档。全档要 2-4 分钟，慢到会被 `--no-verify` 绕过，而**一个被绕过的
+钩子比没有钩子更糟** —— 它给人「已经查过了」的错觉。所以全档留给工单关闭时
+显式调用（CLAUDE.md 第 2.3 节要求的那道门）。
+
+> 门禁跑出来是什么样子、以及 `cargo doc` 为什么必须在里面（clippy 的
+> `-D warnings` 覆盖不到 `broken_intra_doc_links`，有对照证据），
+> 见 VERIFICATION.md 第五节。
+
+**两种 feature 配置的门禁在 2026-12-11 全绿。** 这在当时之前不是：
+`--all-features` 既有 5 处 clippy 错误（已修，见「首要事项」），
+又有 1 条测试失败（已修，见缺口 1 与 1b）。当前数字请自己跑脚本 —— 
+本文档不记它，因为记下的那一刻就开始腐烂。
 
 **未执行**：`cargo miri`、`cargo fuzz`。
 
@@ -491,10 +496,16 @@ debug 构建下同项 2358 ms，相差约 18 倍。
 
 - **`CARGO_HOME=/Users/xjming/xsoft/dev/rust/cargo`**，不在 `~/.cargo`。
   找依赖源码要去那里。
-- **`sqlite_vfs` 不导出 `File` 类型**。`temp.rs:781` 的
-  `use sqlite_vfs::File as VfsFile` 无法编译，不要照抄。
-- `temp.rs` 是被污染的草稿：重复定义、非法语法、未定义函数、错误 import。
-  仅作参考，不要直接复制。
+- **`sqlite_vfs` 不导出 `File` 类型**。曾有草稿在 `temp.rs:781` 写过
+  `use sqlite_vfs::File as VfsFile`，无法编译，不要照抄。
+- ~~`temp.rs` 是被污染的草稿~~ —— **已于 2026-12-11 删除**（`git rm temp.rs`）。
+  删除前独立复核过：`Cargo.toml` 无引用、全仓无 `mod temp` / `include!`、
+  `rustc` 亲自报 `unclosed delimiter at temp.rs:2199`。需要时从
+  `031e055 chore: baseline snapshot` 取回。
+
+  删它的理由不是它有害（它确实不可能被误编译），而是它**和 `src/` 并排躺在
+  仓库根**：任何列目录的人都会看到一个看起来像 Rust 源码的 2199 行文件，
+  必须查本文档才知道是陷阱。它已经被两份文档分别排除过两次，还在那儿。
 
 ## 五、文档
 
