@@ -14,6 +14,7 @@
 
 pub mod bip39_chinese_words;
 pub mod bip39_words;
+pub mod db;
 pub mod envelope;
 pub mod error;
 #[path = "hardware/mod.rs"]

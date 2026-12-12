@@ -1,0 +1,305 @@
+//! 唯一的数据库连接封装（阶段 4a）。
+//!
+//! 规范来源：design.md §4.1（打开数据库的九步）、§4.2（Raw Key 精确要求）、
+//! §4.3（数据库身份绑定）、§8.1（WAL/SHM 加密覆盖的单一连接路径强制）。
+//!
+//! # §8.1：为什么必须只有一个打开点
+//!
+//! SQLCipher 对 WAL 与 `-shm` 文件的加密**只在通过 SQLCipher-aware 连接打开时
+//! 生效**。任何一条用普通 sqlite3 打开同一个 `.db` 的代码路径（迁移脚本、
+//! 诊断工具、测试辅助程序），只要 WAL 里恰好有未提交事务，那些页面就会以
+//! **明文**写出。
+//!
+//! 单实例锁（§9）能缓解多进程，但管不了同进程内的旁路。所以本模块是
+//! 全 crate **唯一**允许调用 `Connection::open` 的地方，并且把三件事绑死：
+//!
+//! 1. 用 Raw Key 语法设密钥（§4.2），不是口令形式；
+//! 2. 写入或校验 `vault_identity`（§4.3），挡住密钥文件与数据库错配；
+//! 3. 不暴露任何能绕过前两件的构造路径 —— 只有 [`VaultDb::create`] 与
+//!    [`VaultDb::open`] 两个入口，且 `open` **必须**带 expected identity。
+//!
+//! 一个「只打开、不校验」的 `open` 看起来更灵活，实际是一条可以忘记校验的
+//! 路径。§4.1 把身份校验列在「向业务层提供连接」之前，所以它是打开过程的一部分，
+//! 不是调用方的自觉。
+//!
+//! # Raw Key 语法是实测确定的
+//!
+//! §4.2 给的形式 `PRAGMA key = "x'<64 位十六进制>'"` 经实测有效
+//! （`tests/sqlcipher_integration.rs`，SQLCipher 4.20.0 community）。
+//! 但有一个**不会报错**的错误用法必须避开：去掉 `x'` 前缀写成
+//! `PRAGMA key = '<hex>'` 照样能打开一个库 —— 它把 64 个字符当口令又过一遍
+//! KDF，得到一把完全不同的密钥。所以「能打开」不能证明用法正确。
+//!
+//! # 为什么设密钥的失败不带 rusqlite::Error
+//!
+//! Raw Key 是拼进 SQL 文本的，于是那条 SQL 里就含着 DB_KEY 的十六进制。
+//! 而 rusqlite 的错误**会把 SQL 原样打出来**：
+//!
+//! - `Error::SqlInputError` 的 Display 是 `"{msg} in {sql} at offset {offset}"`
+//!   （rusqlite-0.43.0 `src/error.rs:334`），`sql` 字段是整条语句；
+//! - SQLite 自己的语法错误也会回显输入 —— 实测 `PRAGMA key = x'..'`（裸 blob，
+//!   语法错）报的是
+//!   `near "x'c3c3…c3'": syntax error in PRAGMA key = x'c3c3…c3'; at offset 13`，
+//!   完整密钥就在里面。
+//!
+//! 所以 [`DbError::RawKeyRejected`] **刻意不携带任何载荷**：只报「被拒」，
+//! 不带语句、不带密钥、不带 SQLite 的原始消息。这一条是「不在错误里泄露密钥」
+//! 的硬要求，不是风格选择。
+
+use std::path::Path;
+
+use rusqlite::Connection;
+
+use crate::keys_file::DB_KEY_LEN;
+
+/// `vault.db` 的格式版本。与 `vault.keys` 的 `FORMAT_VERSION` 是**两个**版本号：
+/// 前者描述数据库内的 schema 约定，后者描述密钥文件的字节布局。
+pub const DB_FORMAT_VERSION: u32 = 1;
+
+/// 身份表的固定行号。单行表，避免「多行里挑一行」这种没有定义良好的读取。
+const IDENTITY_ROW_ID: i64 = 1;
+
+/// 建表与读写身份所用的 SQL。集中在此，便于与规范 §4.3 对照。
+const CREATE_IDENTITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS vault_identity (
+    id             INTEGER PRIMARY KEY,
+    vault_uuid     BLOB    NOT NULL,
+    format_version INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL
+)";
+
+const IDENTITY_TABLE_EXISTS: &str = "SELECT count(*) FROM sqlite_master
+     WHERE type = 'table' AND name = 'vault_identity'";
+
+const WRITE_IDENTITY: &str = "INSERT OR REPLACE INTO vault_identity
+     (id, vault_uuid, format_version, schema_version) VALUES (?1, ?2, ?3, ?4)";
+
+const READ_IDENTITY: &str = "SELECT vault_uuid, format_version, schema_version
+     FROM vault_identity WHERE id = ?1";
+
+/// 一个 Vault 在数据库侧的身份（design.md §4.3）。
+///
+/// §4.3 说清了它能解决什么、不能解决什么：它检测**文件配对错误**
+/// （拿 A 库的 vault.keys 去开 B 库），**不防回滚**。攻击者把一组旧的
+/// vault.db 和旧的 vault.keys 一起恢复，这里的 UUID 是一致的，校验照样通过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultIdentity {
+    /// 与 `vault.keys` 的 `vault_uuid` 逐字节相等。
+    pub vault_uuid: [u8; 16],
+    /// 数据库格式版本，须等于 [`DB_FORMAT_VERSION`]。
+    pub format_version: u32,
+    /// 应用 schema 版本。由调用方给定，本模块只搬运与比较。
+    pub schema_version: u32,
+}
+
+/// 连接封装的失败类别。
+///
+/// 每一类都刻意**不含秘密**：错误会进日志，而日志不是放密钥的地方。
+#[derive(Debug)]
+pub enum DbError {
+    /// 数据库操作失败（不含设密钥那一步，见 [`Self::RawKeyRejected`]）。
+    Sqlite(rusqlite::Error),
+    /// Raw Key 语句执行失败。
+    ///
+    /// **无载荷是设计决定**，理由见模块文档：rusqlite 与 SQLite 都会把 SQL
+    /// 原文回显进错误消息，而那条 SQL 含着 DB_KEY。
+    RawKeyRejected,
+    /// 库里没有 `vault_identity` 表 —— 这个库不是本实现建的，
+    /// 或者密钥文件与数据库错配。
+    IdentityMissing,
+    /// 身份表内容与期望不符。`found` 不是秘密（UUID 是随机标识，
+    /// 且它本来就在 vault.keys 里），带上它才能诊断错配。
+    IdentityMismatch {
+        /// 数据库里实际读到的身份。
+        found: VaultIdentity,
+    },
+    /// 身份表存在但内容不合法：UUID 长度不对，或 `id = 1` 那行缺失。
+    ///
+    /// 属于防御性分支：[`VaultDb::create`] 写进去的一定合法，所以走到这里
+    /// 意味着库被篡改或损坏。
+    IdentityMalformed,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "数据库操作失败: {e}"),
+            // 恒定字符串。不带上是哪一步、哪个库、什么错误码 ——
+            // 那些上下文都可能把 SQL 原文或密钥带出来。
+            Self::RawKeyRejected => write!(f, "数据库密钥被拒绝"),
+            Self::IdentityMissing => write!(f, "数据库缺少 vault_identity 身份表"),
+            Self::IdentityMismatch { found } => write!(
+                f,
+                "数据库身份与密钥文件不匹配：库内格式版本 {}，期望 {}",
+                found.format_version, DB_FORMAT_VERSION
+            ),
+            Self::IdentityMalformed => write!(f, "数据库身份表内容不合法"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(e) => Some(e),
+            Self::RawKeyRejected
+            | Self::IdentityMissing
+            | Self::IdentityMismatch { .. }
+            | Self::IdentityMalformed => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+/// 一个已解锁的数据库连接。
+///
+/// 只持有连接，不持有密钥：DB_KEY 在 [`VaultDb::create`] / [`VaultDb::open`]
+/// 返回后就不再被本类型保留，因此不存在「结构体里攥着一把钥匙」的长期暴露面。
+/// 密钥缓冲区的清零由上层生命周期（design.md §10）负责。
+pub struct VaultDb {
+    conn: Connection,
+}
+
+impl std::fmt::Debug for VaultDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 只报路径。不报连接内部状态，更不报任何密钥材料 ——
+        // `Debug` 会被 `{:?}` 顺手带进错误消息与日志，那条路径上
+        // 不能出现 DB_KEY。
+        match self.conn.path() {
+            Some(path) => f
+                .debug_struct("VaultDb")
+                .field("path", &path)
+                .finish_non_exhaustive(),
+            None => f
+                .debug_struct("VaultDb")
+                .field("path", &"<unnamed>")
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl VaultDb {
+    /// 建库并写入身份。
+    ///
+    /// 对已存在的库**幂等**：建表用 `IF NOT EXISTS`，写身份用 `INSERT OR REPLACE`
+    /// 到固定的 `id = 1` 行，因此重复调用既不会炸也不会丢数据。这是为
+    /// design.md §9.3 的重试场景准备的 —— 那一步失败后要求删除已写入的
+    /// vault.keys 再重来，而数据库文件可能已经部分存在。
+    ///
+    /// 「文件不存在」这个前置条件（§9.2）由上层生命周期检查，不在这一层：
+    /// 这一层是原语，越权拒绝会让重试路径走不通。
+    ///
+    /// # 错误
+    ///
+    /// 见 [`DbError`]。
+    pub fn create(
+        path: &Path,
+        db_key: &[u8; DB_KEY_LEN],
+        identity: &VaultIdentity,
+    ) -> Result<Self, DbError> {
+        let conn = open_with_raw_key(path, db_key)?;
+        conn.execute_batch(CREATE_IDENTITY_TABLE)?;
+        conn.execute(WRITE_IDENTITY, identity_row(identity))?;
+        Ok(Self { conn })
+    }
+
+    /// 打开一个**已验证身份**的库。
+    ///
+    /// 身份校验是打开过程的一部分，不是可选项：读不到身份表、身份表内容不合法、
+    /// 或内容与 `expected` 不一致，都返回错误，调用方拿不到连接。
+    ///
+    /// # 错误
+    ///
+    /// 见 [`DbError`]。
+    pub fn open(
+        path: &Path,
+        db_key: &[u8; DB_KEY_LEN],
+        expected: &VaultIdentity,
+    ) -> Result<Self, DbError> {
+        let conn = open_with_raw_key(path, db_key)?;
+        let found = read_identity(&conn)?;
+        if &found != expected {
+            return Err(DbError::IdentityMismatch { found });
+        }
+        Ok(Self { conn })
+    }
+
+    /// 借出底层连接供业务查询使用。
+    ///
+    /// 暴露 `&Connection` 是有意为之：§8.1 要约束的是**打开**路径，不是查询
+    /// 路径。业务代码拿着一个已经过 Raw Key 与身份校验的连接做查询是安全的；
+    /// 而把每种查询都包一层方法，接口面积会膨胀到和实现一样大，
+    /// 却挡不住任何新的旁路。
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// 用 SQLCipher Raw Key 语法打开数据库。
+///
+/// 这是全 crate 唯一调用 `Connection::open` 的地方（§8.1）。
+///
+/// 设密钥那一步的错误一律折叠成 [`DbError::RawKeyRejected`]，不携带
+/// `rusqlite::Error` —— 理由见模块文档：rusqlite 与 SQLite 都会把 SQL 原文
+/// 回显进错误消息，而那条 SQL 含着 DB_KEY 的十六进制。
+fn open_with_raw_key(path: &Path, db_key: &[u8; DB_KEY_LEN]) -> Result<Connection, DbError> {
+    let conn = Connection::open(path)?;
+
+    // 只含十六进制字符，不存在注入面：db_key 是字节数组，`{b:02x}` 的输出
+    // 恒为 [0-9a-f]，无法构造出引号或分号。
+    let hex: String = db_key.iter().map(|b| format!("{b:02x}")).collect();
+    let statement = format!("PRAGMA key = \"x'{hex}'\";");
+
+    conn.execute_batch(&statement)
+        .map_err(|_| DbError::RawKeyRejected)?;
+    Ok(conn)
+}
+
+/// 读取库内身份。
+fn read_identity(conn: &Connection) -> Result<VaultIdentity, DbError> {
+    let tables: i64 = conn.query_row(IDENTITY_TABLE_EXISTS, [], |row| row.get(0))?;
+    if tables == 0 {
+        return Err(DbError::IdentityMissing);
+    }
+
+    conn.query_row(READ_IDENTITY, rusqlite::params![IDENTITY_ROW_ID], |row| {
+        let uuid: Vec<u8> = row.get(0)?;
+        let format_version: i64 = row.get(1)?;
+        let schema_version: i64 = row.get(2)?;
+        Ok(VaultIdentity {
+            // 长度不对就是被篡改或损坏，折叠成 IdentityMalformed。
+            // 这里不能用 expect：输入来自文件，属于可预期失败。
+            vault_uuid: uuid
+                .try_into()
+                .map_err(|_| rusqlite::Error::InvalidColumnIndex(0))?,
+            format_version: u32_to_i64(format_version)?,
+            schema_version: u32_to_i64(schema_version)?,
+        })
+    })
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => DbError::IdentityMalformed,
+        rusqlite::Error::FromSqlConversionFailure(..) => DbError::IdentityMalformed,
+        other => DbError::Sqlite(other),
+    })
+}
+
+/// 把库里的有符号整数转回 u32。负数说明内容不合法。
+fn u32_to_i64(value: i64) -> Result<u32, rusqlite::Error> {
+    u32::try_from(value).map_err(|_| rusqlite::Error::InvalidColumnIndex(0))
+}
+
+/// 绑定身份行的参数。
+fn identity_row(identity: &VaultIdentity) -> [rusqlite::types::Value; 4] {
+    use rusqlite::types::Value;
+    [
+        Value::Integer(IDENTITY_ROW_ID),
+        Value::Blob(identity.vault_uuid.to_vec()),
+        Value::Integer(i64::from(identity.format_version)),
+        Value::Integer(i64::from(identity.schema_version)),
+    ]
+}
