@@ -34,12 +34,45 @@ default = []
 keychain = ["dep:keyring"]
 
 [dependencies]
-# SQLite 绑定。bundled 会编译内置的 C 版 SQLite amalgamation：
-# 加密层是纯 Rust，但 SQLite 引擎本体不是，见 design.md 的说明修正。
+# SQLite 绑定 + SQLCipher 加密。
 #
-# 版本下限 0.41.0 用于修复 RUSTSEC-2026-0459 / CVE-2026-119375：
-# 0.41.0 起依赖 libsqlite3-sys ^0.39.0，该版本已修补 C 版 SQLite 的漏洞。
-rusqlite = { version = "0.43", features = ["bundled"] }
+# # 2026-12-12 修正：此前是 `features = ["bundled"]`，SQLCipher 从未被启用
+#
+# 证据：`Cargo.lock` 里 `sqlcipher` 出现 0 次，`cargo tree -e features`
+# 的完整特性展开图里也没有 sqlcipher。也就是说本仓库编译出来的库一直是
+# **明文 SQLite**，`PRAGMA key` 是空操作 —— 整个信封加密设计压在它上面，
+# 而它从来没生效过。
+#
+# 原因是 rusqlite 的 SQLCipher 是**独立特性**，`bundled` 够不着它：
+# `bundled-sqlcipher` = `libsqlite3-sys/bundled-sqlcipher` + `bundled` + `codec`，
+# 后者再拉 `dep:sqlcipher-src`。
+#
+# # 为什么选 vendored-openssl 而不是朴素 bundled-sqlcipher
+#
+# 理由是**可重复构建**（design.md §4 要求「选择可重复构建的依赖组合」）。
+# `libsqlite3-sys` 0.40 的 build.rs 先调 `find_openssl_dir()`：找到就动态链接
+# `dylib=crypto`，找不到（且非 Windows）才回退到 sqlcipher-src 自带的
+# libtomcrypt 1.18.2。于是朴素 `bundled` 的加密后端**随构建机变化** ——
+# 开发机上有 Homebrew OpenSSL 4.1.1 就链它，CI 或用户机器上没有就换一套。
+# `vendored-openssl` 始终用 openssl-sys 自带的 OpenSSL，产物与机器无关。
+#
+# 代价（两条，都要知道）：
+# 1. 首次构建从源码编 OpenSSL，约 10 分钟量级（之后进 target/ 缓存）。
+# 2. openssl-sys 进入依赖树。它有自身的 CVE 历史，但也是被审计最多的加密库
+#    之一；相比之下 libtomcrypt 在 SQLCipher 语境下审计程度更低，且
+#    sqlcipher-src 的 crate 描述明说它是 "for targets without a system crypto
+#    library" 的兜底，不是主线配置。
+#
+# # 版本链条（本次已逐环核实，非凭记忆）
+#
+# rusqlite 0.43 → libsqlite3-sys 0.40 → `sqlcipher-src` 被钉死在 `=420.0.0`
+# （SQLCipher 4.20.0 / SQLite 3.54.1），**没有选择余地**。该版本满足
+# 「不低于 4.15.0」的下限。rusqlite 下限取 0.43 是因为 0.41.x 只到
+# libsqlite3-sys 0.39.x，那条链上够不到这条 sqlcipher-src。
+#
+# 注意：加密层现在是 C（SQLCipher + OpenSSL），不再是纯 Rust。旧注释那句
+# 「加密层是纯 Rust」描述的是已被本分支取代的自定义信封架构。
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 # 系统钥匙串（仅 keychain feature 下编译）
 keyring = { version = "3.6", optional = true }
