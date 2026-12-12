@@ -22,6 +22,7 @@ pub mod hardware;
 pub mod keys_file;
 pub mod keys_store;
 pub mod recovery;
+pub mod vault;
 pub mod vault_legacy;
 pub mod vfs;
 

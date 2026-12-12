@@ -1,0 +1,422 @@
+//! 新 Vault 生命周期（阶段 4b）。
+//!
+//! 规范来源：`docs/specs/vault-keys-format-v1.md` §9（状态机与操作表）、
+//! §9.3（`create` 的十步序列）、design.md §4.1（打开数据库的九步）、
+//! §7.1（凭据轮换）、§7 B3（认证失败不得泄露槽位信息）。
+//!
+//! # 这一层编排什么
+//!
+//! 底层三件各自就位并各有测试：
+//!
+//! - [`crate::keys_file`]：格式解析/序列化、Argon2id 派生、AEAD 包装、头部认证码；
+//! - [`crate::keys_store`]：原子更新协议（§5 九步、§5.2 无 `.bak`）；
+//! - [`crate::db`]：唯一连接封装（§8.1）、Raw Key、`vault_identity` 绑定。
+//!
+//! 本层把它们接成 §9.2 操作表里的操作，并守住 §9.1：
+//! **只有 `Closed` 与 `Unlocked` 两个状态，没有「部分解锁」**。
+//!
+//! # 为什么用所有权而不是运行时标志表达状态
+//!
+//! `enum State { Closed, Unlocked }` 加运行时检查也能表达，但那样
+//! `change_password` 在 `Closed` 态照样能调用，错误要等到运行时才发现。
+//! 这里用**所有权**：[`Vault::create`] / [`Vault::unlock`] 返回
+//! [`UnlockedVault`]，[`UnlockedVault::lock`] 消耗它并交出 [`Vault`]。
+//! `Closed` 态下拿不到需要 DB_KEY 的方法，因为那个类型根本不存在。
+//!
+//! 代价是 `lock()` 之后必须重新 `unlock()` 才能继续用 —— 那正是状态机的意思。
+//!
+//! # §9.3 的顺序约束：密钥文件先于数据库
+//!
+//! 规范明确「步骤 8 先于 9：密钥文件是打开数据库的前提，反过来会留下一个
+//! 『有库无钥』的孤儿文件。若步骤 9 失败，必须删除已写入的 vault.keys」。
+//! [`Vault::create`] 照这个顺序做，并在数据库创建失败时删掉密钥文件。
+//!
+//! # §6.1 的顺序约束：先解出 DB_KEY，再验头部认证码
+//!
+//! 头部认证码的密钥由 DB_KEY 派生，所以「在解包前验证头部 MAC」在数学上
+//! 不可能。[`Vault::unlock`] 因此分两段：先只做结构解析，逐槽尝试解出
+//! DB_KEY，拿到之后才验认证码。
+//!
+//! # 不在本层的事
+//!
+//! - `change_password` / `reset_recovery`（§7.1）属阶段 4c；
+//! - 单实例锁（§9）属阶段 4d；
+//! - 硬件槽解锁：格式的槽布局里没有 provider / key_id 字段
+//!   （`slot_id | version | reserved u16 | salt | nonce | wrapped`），
+//!   所以本层只处理密码槽与恢复槽。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use zeroize::Zeroizing;
+
+use crate::db::{DbError, VaultDb, VaultIdentity, DB_FORMAT_VERSION};
+use crate::keys_file::{
+    self, KdfParams, KeySlot, KeysFile, DB_KEY_LEN, KEK_LEN, MAC_LEN, NONCE_LEN, SALT_LEN,
+    SLOT_ID_PASSWORD, SLOT_ID_RECOVERY, SLOT_VERSION_1, WRAPPED_LEN,
+};
+use crate::keys_store::{KeysStore, KeysStoreError};
+
+/// 应用 schema 版本，写进库内 `vault_identity` 表并在解锁时比对。
+///
+/// 与 `DB_FORMAT_VERSION`（数据库格式约定）和 `keys_file::FORMAT_VERSION`
+/// （密钥文件字节布局）是**三个**独立的版本号：改一个不必然改另一个。
+pub const APP_SCHEMA_VERSION: u32 = 1;
+
+/// 一个 Vault 的定位符：数据库文件与密钥文件的路径。
+///
+/// 它**不持有**任何秘密，也不持有连接 —— 那两样都只在 [`UnlockedVault`] 里。
+/// 所以 [`Vault`] 本身可以被随意传递、存储、打印。
+#[derive(Debug, Clone)]
+pub struct Vault {
+    db_path: PathBuf,
+    keys_path: PathBuf,
+}
+
+/// 已解锁的 Vault 句柄：持有连接与 DB_KEY。
+///
+/// [`UnlockedVault::lock`] 消耗它：连接随之关闭，DB_KEY 由 `Zeroizing` 清零。
+/// 这就是 §9.1 的 `Unlocked → Closed`。
+pub struct UnlockedVault {
+    vault: Vault,
+    db: VaultDb,
+    db_key: Zeroizing<[u8; DB_KEY_LEN]>,
+    vault_uuid: [u8; 16],
+}
+
+impl std::fmt::Debug for UnlockedVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // **刻意手写而不是 derive**：`derive(Debug)` 会逐字段打印，而
+        // `db_key` 是 `Zeroizing<[u8; 32]>`，它的 Debug 会输出那 32 个字节 ——
+        // DB_KEY 就进了错误消息与日志。`Zeroizing` 保证的是「离开作用域清零」，
+        // 不是「不被打印」。
+        //
+        // 所以这里只报路径与 UUID：可定位，且不含秘密。
+        f.debug_struct("UnlockedVault")
+            .field("db_path", &self.vault.db_path)
+            .field("keys_path", &self.vault.keys_path)
+            .field("vault_uuid", &self.vault_uuid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 生命周期操作的失败类别。
+///
+/// 每一类都刻意**不含秘密**：错误会进日志，而日志不是放凭据或密钥的地方。
+/// [`VaultError::AuthenticationFailed`] 的文案尤其受限 —— 规范 §7 B3 要求
+/// 它不泄露「哪个槽被试过」，否则文件读取者能据此推断哪些槽存在。
+#[derive(Debug)]
+pub enum VaultError {
+    /// 密钥文件的读写或原子更新失败。
+    Keys(KeysStoreError),
+    /// 数据库侧失败：Raw Key 被拒、身份错配、连接打不开。
+    Db(DbError),
+    /// 密钥文件的字节结构不合法。
+    Format(keys_file::KeysFileError),
+    /// §9.2 的前置条件不满足：Vault 已经存在。
+    ///
+    /// `create` 拒绝覆盖已有金库 —— 静默销毁一个金库比报错糟糕得多。
+    AlreadyExists,
+    /// 凭据不对，或密钥文件损坏/被篡改。
+    ///
+    /// **这两种原因刻意不可区分**（§7 B3）。文案里也不得出现槽位名称。
+    AuthenticationFailed,
+    /// 密钥文件不存在。
+    NotFound,
+}
+
+impl std::fmt::Display for VaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keys(e) => write!(f, "密钥文件操作失败: {e}"),
+            Self::Db(e) => write!(f, "数据库操作失败: {e}"),
+            Self::Format(e) => write!(f, "密钥文件格式非法: {e}"),
+            Self::AlreadyExists => write!(f, "Vault 已存在，不会覆盖它"),
+            // 恒定字符串。不提凭据种类、不提槽、不提是哪一步失败 ——
+            // 那些都会让读取者获知文件里有哪些槽（§7 B3）。
+            Self::AuthenticationFailed => write!(f, "凭据无效或密钥文件无法验证"),
+            Self::NotFound => write!(f, "Vault 密钥文件不存在"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Keys(e) => Some(e),
+            Self::Db(e) => Some(e),
+            Self::Format(e) => Some(e),
+            Self::AlreadyExists | Self::AuthenticationFailed | Self::NotFound => None,
+        }
+    }
+}
+
+impl From<KeysStoreError> for VaultError {
+    fn from(e: KeysStoreError) -> Self {
+        Self::Keys(e)
+    }
+}
+
+impl From<DbError> for VaultError {
+    fn from(e: DbError) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl From<keys_file::KeysFileError> for VaultError {
+    fn from(e: keys_file::KeysFileError) -> Self {
+        Self::Format(e)
+    }
+}
+
+impl Vault {
+    /// 绑定一对文件路径。**不检查**它们是否存在。
+    #[must_use]
+    pub fn new(db_path: impl Into<PathBuf>, keys_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+            keys_path: keys_path.into(),
+        }
+    }
+
+    /// 数据库文件路径。
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// 密钥文件路径。
+    #[must_use]
+    pub fn keys_path(&self) -> &Path {
+        &self.keys_path
+    }
+
+    /// 建库并解锁（§9.2：前置「文件不存在」，后置 `Unlocked`）。
+    ///
+    /// 按 §9.3 的十步序列执行。其中第 7、8 步（签名与原子写入）由
+    /// [`KeysStore::store`] 承担，第 9 步（Raw Key 建库 + 写身份）由
+    /// [`VaultDb::create`] 承担，本方法负责编排与第 10 步的清零。
+    ///
+    /// # 错误
+    ///
+    /// - [`VaultError::AlreadyExists`]：任一路径已存在；
+    /// - 其余见 [`VaultError`]。
+    ///
+    /// 数据库创建失败时会**删掉已写入的密钥文件**（§9.3 的要求），
+    /// 不留「有钥无库」的孤儿。
+    pub fn create(&self, password: &str, recovery: &str) -> Result<UnlockedVault, VaultError> {
+        // §9.2 前置条件。先查，避免覆盖一个已有金库。
+        if self.db_path.exists() || self.keys_path.exists() {
+            return Err(VaultError::AlreadyExists);
+        }
+
+        // §9.3 步骤 1–2：CSPRNG 生成 DB_KEY 与 vault_uuid。
+        let db_key = Zeroizing::new(random_array::<DB_KEY_LEN>());
+        let vault_uuid = random_array::<16>();
+
+        // §9.3 步骤 6 的 KDF 参数。创建期下限与解析期上限都由
+        // KdfParams::recommended() 保证，serialize 也会再查一次。
+        let kdf = KdfParams::recommended();
+
+        // §9.3 步骤 3：每个槽独立 salt。
+        //
+        // salt 必须在这里选定，不能交给 seal —— 它是 KEK 派生的输入，
+        // 而 KEK 是 seal 的输入。seal 只生成 nonce。
+        let salt_password = random_array::<SALT_LEN>();
+        let salt_recovery = random_array::<SALT_LEN>();
+
+        // §9.3 步骤 4：从两个凭据分别派生 KEK。
+        let kek_password = keys_file::derive_kek(&kdf, password, &salt_password)?;
+        let kek_recovery = keys_file::derive_kek(&kdf, recovery, &salt_recovery)?;
+
+        // §9.3 步骤 5：用两个 KEK 分别包装同一个 DB_KEY，各自独立 nonce。
+        let slot_password = seal_slot(
+            SLOT_ID_PASSWORD,
+            salt_password,
+            &kek_password,
+            &db_key,
+            &vault_uuid,
+            &kdf,
+        )?;
+        let slot_recovery = seal_slot(
+            SLOT_ID_RECOVERY,
+            salt_recovery,
+            &kek_recovery,
+            &db_key,
+            &vault_uuid,
+            &kdf,
+        )?;
+
+        // §9.3 步骤 6：构造完整内容，generation = 0。
+        // header_mac 填零 —— store 会用 db_key 重算并覆盖它。
+        let file = KeysFile {
+            vault_uuid,
+            generation: 0,
+            kdf,
+            slots: vec![slot_password, slot_recovery],
+            header_mac: [0u8; MAC_LEN],
+        };
+
+        // §9.3 步骤 7–8：签名 + 原子写入。store 内部完成验证。
+        let store = KeysStore::open(&self.keys_path);
+        store.store(&file, &db_key)?;
+
+        // §9.3 步骤 9：以 Raw Key 创建数据库并写入身份。
+        //
+        // 这一步失败必须删掉刚写入的密钥文件：密钥文件是打开数据库的前提，
+        // 留下它就等于留下一个「有钥无库」的孤儿，而孤儿密钥文件里装着
+        // 能解开 DB_KEY 的凭据槽（与 §5.2 同一类风险）。
+        let identity = VaultIdentity {
+            vault_uuid,
+            format_version: DB_FORMAT_VERSION,
+            schema_version: APP_SCHEMA_VERSION,
+        };
+        let db = match VaultDb::create(&self.db_path, &db_key, &identity) {
+            Ok(db) => db,
+            Err(e) => {
+                let _ = fs::remove_file(&self.keys_path);
+                return Err(VaultError::Db(e));
+            }
+        };
+
+        // §9.3 步骤 10：清零中间密钥缓冲。
+        // kek_password / kek_recovery 是 Zeroizing，离开作用域即清零；
+        // db_key 移交给了 UnlockedVault，由 lock() 或 drop 清零。
+        Ok(UnlockedVault {
+            vault: self.clone(),
+            db,
+            db_key,
+            vault_uuid,
+        })
+    }
+
+    /// 解锁（§9.2：前置 `Closed`，后置 `Unlocked`）。
+    ///
+    /// 凭据可以是主密码，也可以是恢复码 —— 本方法**不要求调用方说明是哪一种**。
+    /// 它逐槽尝试：用槽里的 salt 与文件里的 KDF 参数派生 KEK，再解包 DB_KEY。
+    /// 第一个成功的槽胜出。
+    ///
+    /// 全部失败时返回 [`VaultError::AuthenticationFailed`]，**不区分**
+    /// 「凭据错」与「文件损坏/被篡改」（§7 B3）。
+    ///
+    /// # 错误
+    ///
+    /// - [`VaultError::NotFound`]：密钥文件不存在；
+    /// - [`VaultError::Format`]：字节结构不合法；
+    /// - [`VaultError::AuthenticationFailed`]：没有槽能被这份凭据解开；
+    /// - [`VaultError::Db`]：身份错配，或数据库打不开。
+    pub fn unlock(&self, credential: &str) -> Result<UnlockedVault, VaultError> {
+        let bytes = match fs::read(&self.keys_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VaultError::NotFound),
+            Err(e) => return Err(VaultError::Keys(KeysStoreError::Io(e))),
+        };
+
+        // §6.1：头部认证码的密钥由 DB_KEY 派生，所以**解出 DB_KEY 之前
+        // 不可能验证它**。这里只做结构解析，认证码留到拿到 DB_KEY 之后。
+        let file = KeysFile::parse(&bytes)?;
+
+        let db_key = unwrap_db_key(&file, credential)?;
+
+        // 拿到 DB_KEY 之后才验头部认证码。
+        file.verify_header_mac(&bytes, &db_key)
+            .map_err(|_| VaultError::AuthenticationFailed)?;
+
+        let identity = VaultIdentity {
+            vault_uuid: file.vault_uuid,
+            format_version: DB_FORMAT_VERSION,
+            schema_version: APP_SCHEMA_VERSION,
+        };
+        let db = VaultDb::open(&self.db_path, &db_key, &identity)?;
+
+        Ok(UnlockedVault {
+            vault: self.clone(),
+            db,
+            db_key,
+            vault_uuid: file.vault_uuid,
+        })
+    }
+}
+
+impl UnlockedVault {
+    /// 借出数据库连接供业务查询使用。
+    ///
+    /// 与 [`VaultDb::connection`] 同一条理由：§8.1 约束的是**打开**路径，
+    /// 不是查询路径。
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        self.db.connection()
+    }
+
+    /// 本 Vault 的 UUID，与 `vault.keys` 里持久化的那个相同。
+    #[must_use]
+    pub fn vault_uuid(&self) -> [u8; 16] {
+        self.vault_uuid
+    }
+
+    /// 关闭并回到 `Closed`（§9.2）。
+    ///
+    /// 消耗 `self`：连接随之关闭，DB_KEY 由 `Zeroizing` 清零。
+    /// 要再用必须重新 [`Vault::unlock`] —— 这就是状态机。
+    pub fn lock(self) -> Vault {
+        // 显式 drop 而不是依赖字段声明顺序：连接先关、DB_KEY 后清零，
+        // 这样「连接还开着但钥匙已没了」的窗口不存在。
+        drop(self.db);
+        drop(self.db_key);
+        self.vault
+    }
+}
+
+/// 构造一个槽并用给定 KEK 封装 DB_KEY（§9.3 步骤 5）。
+///
+/// `salt` 由调用方选定并原样保留；`nonce` 由 `seal` 生成。
+fn seal_slot(
+    slot_id: u8,
+    salt: [u8; SALT_LEN],
+    kek: &Zeroizing<[u8; KEK_LEN]>,
+    db_key: &Zeroizing<[u8; DB_KEY_LEN]>,
+    vault_uuid: &[u8; 16],
+    kdf: &KdfParams,
+) -> Result<KeySlot, VaultError> {
+    let mut slot = KeySlot {
+        slot_id,
+        version: SLOT_VERSION_1,
+        salt,
+        // nonce 与 wrapped 由 seal 整段覆盖，这里的零值只是占位。
+        nonce: [0u8; NONCE_LEN],
+        wrapped: [0u8; WRAPPED_LEN],
+    };
+    slot.seal(kek, db_key, vault_uuid, kdf)?;
+    Ok(slot)
+}
+
+/// 逐槽尝试解出 DB_KEY（§4.1 步骤 3–5）。
+///
+/// 失败原因**全部折叠**成 [`VaultError::AuthenticationFailed`]：规范 §7 B3
+/// 要求区分「密码错」与「恢复码错」不得泄露哪些槽存在。所以这里连
+/// 「哪个槽试过、为什么失败」都不保留。
+fn unwrap_db_key(
+    file: &KeysFile,
+    credential: &str,
+) -> Result<Zeroizing<[u8; DB_KEY_LEN]>, VaultError> {
+    for slot in &file.slots {
+        // 派生失败（KDF 参数不合法等）也折叠：那同样是「这个槽解不开」，
+        // 而原因可能是文件被篡改，不该与「凭据错」区分开告诉调用方。
+        let Ok(kek) = keys_file::derive_kek(&file.kdf, credential, &slot.salt) else {
+            continue;
+        };
+        if let Ok(db_key) = slot.open(&kek, &file.vault_uuid, &file.kdf) {
+            return Ok(db_key);
+        }
+    }
+    Err(VaultError::AuthenticationFailed)
+}
+
+/// CSPRNG 填充一个定长数组。
+fn random_array<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut out);
+    out
+}

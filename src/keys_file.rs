@@ -138,7 +138,7 @@ const KDF_VERSION_1: u8 = 1;
 // AEAD 标识已上移为公开的 [`AEAD_ALGORITHM`]，因为它要进 AAD 构造，
 // 而 AAD 构造是公开契约的一部分。
 const MAC_ALGORITHM_HMAC_SHA256: u8 = 1;
-const SLOT_VERSION_1: u8 = 1;
+pub const SLOT_VERSION_1: u8 = 1;
 
 // ---------------------------------------------------------------------------
 // 头部字段偏移（规范 §3 的表格）
@@ -166,10 +166,10 @@ const SLOT_OFF_SALT: usize = 4;
 const SLOT_OFF_NONCE: usize = 20;
 const SLOT_OFF_WRAPPED: usize = 44;
 
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 24;
+pub const SALT_LEN: usize = 16;
+pub const NONCE_LEN: usize = 24;
 /// 32 字节 DB_KEY 密文 + 16 字节 Poly1305 tag。
-const WRAPPED_LEN: usize = 48;
+pub const WRAPPED_LEN: usize = 48;
 
 // ---------------------------------------------------------------------------
 // 公开类型
