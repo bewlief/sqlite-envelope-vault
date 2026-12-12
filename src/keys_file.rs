@@ -28,6 +28,8 @@
 use std::ops::Range;
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::RngCore;
 use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
@@ -103,10 +105,28 @@ pub const REQUIRED_OUT_LEN: u32 = 32;
 /// KEK 长度，与 [`REQUIRED_OUT_LEN`] 同值，供类型签名使用。
 pub const KEK_LEN: usize = 32;
 
+/// 规范 §1：DB_KEY 长度。256 位，由 CSPRNG 生成，**不由用户密码派生**。
+pub const DB_KEY_LEN: usize = 32;
+
+/// 规范 §3：AEAD 算法标识。`1` = XChaCha20-Poly1305。
+pub const AEAD_ALGORITHM: u8 = 1;
+
+/// 规范 §5.2：槽 AAD 的 purpose 标签。
+///
+/// 带版本号是必要的：将来若同一密钥文件要包装多种用途的密钥，
+/// 旧标签不得被新用途复用，否则一段密文可以在不同用途间被搬移。
+pub const PURPOSE_LABEL: &[u8; 24] = b"sev/vault-keys/db-key/v1";
+
+/// 规范 §5：AAD 总长度。
+///
+/// 8 + 2 + 16 + 1 + 1 + 4 + 4 + 4 + 4 + 1 + 1 + 1 + 24 = **71**。
+pub const AAD_LEN: usize = 71;
+
 /// 规范 §3：算法标识。
 const KDF_ALGORITHM_ARGON2ID: u8 = 1;
 const KDF_VERSION_1: u8 = 1;
-const AEAD_ALGORITHM_XCHACHA20_POLY1305: u8 = 1;
+// AEAD 标识已上移为公开的 [`AEAD_ALGORITHM`]，因为它要进 AAD 构造，
+// 而 AAD 构造是公开契约的一部分。
 const MAC_ALGORITHM_HMAC_SHA256: u8 = 1;
 const SLOT_VERSION_1: u8 = 1;
 
@@ -255,6 +275,23 @@ pub enum KeysFileError {
     DuplicateSlotId { slot_id: u8 },
     /// A14：`slot_id` 不是已知的 `1` / `2` / `3`。
     UnknownSlotId { found: u8 },
+    /// 规范 §7 阶段 B：槽解包失败 —— KEK 错、密文被篡改、AAD 不匹配，
+    /// 或解出的长度不对。
+    ///
+    /// **这四种原因必须给出完全相同的错误值**，不只是同一类别。规范 §7 B3
+    /// 的理由：区分「密码错」与「恢复码错」会让文件读取者获知哪些槽存在。
+    /// 所以本变体是**无字段**的，且 [`std::fmt::Display`] 输出恒定字符串 ——
+    /// 连消息文本里都不含槽标识，因为错误会进日志。
+    AuthenticationFailed,
+    /// AEAD 运算本身失败（目前只有加密路径会走到）。
+    ///
+    /// 加密路径上这属于不可能：nonce 长度固定 24、明文固定 32 字节，
+    /// XChaCha20-Poly1305 没有可失败的输入。但 API 返回 `Result`，
+    /// 所以显式处理而不是 `expect`。
+    ///
+    /// **当前无测试直接覆盖** —— 构造它需要让 AEAD 库在合法输入上失败，
+    /// 那只能靠 mock，而 mock 一个密码学原语测不出真实性质。
+    AeadError { operation: &'static str },
 }
 
 impl std::fmt::Display for KeysFileError {
@@ -310,6 +347,10 @@ impl std::fmt::Display for KeysFileError {
                 write!(f, "未知的密钥槽版本 {found}（本实现为 {expected}）")
             }
             Self::DuplicateSlotId { slot_id } => write!(f, "密钥槽 id {slot_id} 重复"),
+            // 恒定字符串，不含任何槽标识或可区分失败原因的信息 ——
+            // 见该变体的文档注释。
+            Self::AuthenticationFailed => write!(f, "凭据或密钥文件认证失败"),
+            Self::AeadError { operation } => write!(f, "AEAD {operation} 运算失败"),
             Self::UnknownSlotId { found } => write!(f, "未知的密钥槽 id {found}"),
         }
     }
@@ -527,6 +568,170 @@ pub fn derive_kek(
 }
 
 // ---------------------------------------------------------------------------
+// AEAD：AAD 构造与槽的封装/解包（规范 §3.3、§5、§7 阶段 B）
+// ---------------------------------------------------------------------------
+
+/// 规范 §5：构造槽的 AEAD AAD（[`AAD_LEN`] 字节）。
+///
+/// 绑定顺序与规范 §5 的构造式逐项对应。`kdf_algorithm` 与 `kdf_version`
+/// 单独传参而不只从 `kdf` 里取，是为了让「这两个字段被绑进 AAD」在调用点
+/// 就看得见 —— 它们是最容易被后来者漏掉的两项。
+///
+/// # 为什么把 KDF 参数也绑进来
+///
+/// 规范 §5.1 的理由：若 AAD 不覆盖 KDF 参数，攻击者虽无法伪造槽的密文，
+/// 但能篡改头部的 Argon2id 参数，强迫受害者用被指定的资源消耗跑一次
+/// 注定认证失败的派生。规范 §3.2 的拒绝阈值挡得住超限值，挡不住阈值内的
+/// 抬高。绑进 AAD 之后，任何篡改都会让认证失败。
+///
+/// 代价是 KDF 参数创建后不可变更 —— 否则所有槽的 AAD 都变了。
+#[must_use]
+pub fn build_aad(
+    vault_uuid: &[u8; 16],
+    kdf_algorithm: u8,
+    kdf_version: u8,
+    kdf: &KdfParams,
+    slot_id: u8,
+    slot_version: u8,
+) -> [u8; AAD_LEN] {
+    let mut aad = [0u8; AAD_LEN];
+    let mut at = 0usize;
+
+    let mut put = |bytes: &[u8]| {
+        let end = at + bytes.len();
+        aad[at..end].copy_from_slice(bytes);
+        at = end;
+    };
+
+    put(MAGIC);
+    put(&FORMAT_VERSION.to_le_bytes());
+    put(vault_uuid);
+    put(&[kdf_algorithm]);
+    put(&[kdf_version]);
+    put(&kdf.memory_kib.to_le_bytes());
+    put(&kdf.iterations.to_le_bytes());
+    put(&kdf.lanes.to_le_bytes());
+    put(&kdf.out_len.to_le_bytes());
+    put(&[AEAD_ALGORITHM]);
+    put(&[slot_id]);
+    put(&[slot_version]);
+    put(PURPOSE_LABEL);
+
+    debug_assert_eq!(at, AAD_LEN, "AAD 构造必须恰好填满 {AAD_LEN} 字节");
+    aad
+}
+
+impl KeySlot {
+    /// 用给定 KEK 封装 DB_KEY，并生成本槽全新的 salt 与 nonce。
+    ///
+    /// salt 与 nonce 由 CSPRNG 生成。规范 §3.3：「每个槽使用独立 nonce。
+    /// 不得复用同一密钥下的 nonce。」所以每次封装都重新生成，
+    /// 而不是让调用方传入 —— 传入就会有人传重复的。
+    ///
+    /// `kdf` 只用于重建 AAD，**不参与派生**：KEK 是调用方已经持有的。
+    pub fn seal(
+        &mut self,
+        kek: &[u8; KEK_LEN],
+        db_key: &[u8; DB_KEY_LEN],
+        vault_uuid: &[u8; 16],
+        kdf: &KdfParams,
+    ) -> Result<(), KeysFileError> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+
+        rand::thread_rng().fill_bytes(&mut self.salt);
+        rand::thread_rng().fill_bytes(&mut self.nonce);
+
+        let cipher = XChaCha20Poly1305::new(kek.into());
+        let nonce = XNonce::from_slice(&self.nonce);
+        let aad = build_aad(
+            vault_uuid,
+            kdf.algorithm,
+            kdf.version,
+            kdf,
+            self.slot_id,
+            self.version,
+        );
+
+        // 32 字节明文 → 32 字节密文 + 16 字节 tag = 48 字节，正好是 wrapped 的长度。
+        //
+        // AAD 必须经 `Payload` 传入。直接写 `encrypt(nonce, plaintext)` 会
+        // **编译通过但完全不用 AAD** —— 那时所有「换金库/换槽必须失败」的
+        // 测试都会假通过，因为认证根本没覆盖那些字段。这个坑由编译器的
+        // unused_variables 警告抓到：aad 算了却没人用。
+        let sealed = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: db_key.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| KeysFileError::AeadError {
+                operation: "encrypt",
+            })?;
+
+        if sealed.len() != WRAPPED_LEN {
+            return Err(KeysFileError::AeadError {
+                operation: "encrypt",
+            });
+        }
+        self.wrapped.copy_from_slice(&sealed);
+        Ok(())
+    }
+
+    /// 用给定 KEK 解出 DB_KEY。
+    ///
+    /// `kdf` 只用于重建 AAD，**不重跑 KDF** —— KEK 是调用方传进来的。
+    ///
+    /// # 错误
+    ///
+    /// KEK 错、密文被篡改、AAD 不匹配（换金库或换槽）、解出长度不对 ——
+    /// 这四种原因**一律返回同一个** [`KeysFileError::AuthenticationFailed`]。
+    /// 规范 §7 B3 的理由：区分它们会让文件读取者获知哪些槽存在。
+    pub fn open(
+        &self,
+        kek: &[u8; KEK_LEN],
+        vault_uuid: &[u8; 16],
+        kdf: &KdfParams,
+    ) -> Result<Zeroizing<[u8; DB_KEY_LEN]>, KeysFileError> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+
+        let cipher = XChaCha20Poly1305::new(kek.into());
+        let nonce = XNonce::from_slice(&self.nonce);
+        let aad = build_aad(
+            vault_uuid,
+            kdf.algorithm,
+            kdf.version,
+            kdf,
+            self.slot_id,
+            self.version,
+        );
+
+        // 同样必须经 `Payload` 传 AAD，否则认证不覆盖 vault_uuid / slot_id /
+        // KDF 参数，「换金库必须失败」与「换槽必须失败」都是假通过。
+        let plain = cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: self.wrapped.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| KeysFileError::AuthenticationFailed)?;
+
+        // 长度不对也归入认证失败：它是一个可区分的失败原因，
+        // 而规范 §7 B3 要求失败原因不可区分。
+        if plain.len() != DB_KEY_LEN {
+            return Err(KeysFileError::AuthenticationFailed);
+        }
+
+        let mut db_key = [0u8; DB_KEY_LEN];
+        db_key.copy_from_slice(&plain);
+        Ok(Zeroizing::new(db_key))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 解析与序列化
 // ---------------------------------------------------------------------------
 
@@ -627,7 +832,7 @@ impl KeysFile {
 
         // --- A12：算法标识 ---
         let aead_algorithm = bytes[OFF_AEAD_ALGORITHM];
-        if aead_algorithm != AEAD_ALGORITHM_XCHACHA20_POLY1305 {
+        if aead_algorithm != AEAD_ALGORITHM {
             return Err(KeysFileError::UnknownAlgorithm {
                 field: "aead_algorithm",
                 found: aead_algorithm,
@@ -712,7 +917,7 @@ impl KeysFile {
         out.extend_from_slice(&self.kdf.iterations.to_le_bytes());
         out.extend_from_slice(&self.kdf.lanes.to_le_bytes());
         out.extend_from_slice(&self.kdf.out_len.to_le_bytes());
-        out.push(AEAD_ALGORITHM_XCHACHA20_POLY1305);
+        out.push(AEAD_ALGORITHM);
         out.push(MAC_ALGORITHM_HMAC_SHA256);
 
         for slot in &self.slots {
