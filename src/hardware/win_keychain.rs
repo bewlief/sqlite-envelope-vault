@@ -5,13 +5,14 @@
 //! 让未实现的路径显式失败，好过返回一个看似可用的假密钥。
 //!
 //! Linux TPM 2.0 与 Secure Enclave 同理，仅在
-//! [`crate::envelope::hardware_providers`] 中保留标识位，未提供 provider 实现。
+//! [`hardware_providers`] 中保留标识位，未提供 provider 实现。
 
 use zeroize::Zeroizing;
 
+use super::hardware_providers;
 use super::HardwareProvider;
-use crate::envelope::{hardware_providers, DEK_SIZE};
 use crate::error::{Result, VaultError};
+use crate::keys_file::DB_KEY_LEN;
 
 /// Windows 凭据管理器 / DPAPI 提供商（骨架）。
 #[derive(Clone, Copy, Debug, Default)]
@@ -51,15 +52,15 @@ impl HardwareProvider for WinKeychainProvider {
         "Windows Credential Manager / DPAPI (unimplemented skeleton)"
     }
 
-    fn get_or_create_key(&self, _key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+    fn get_or_create_key(&self, _key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>> {
         Err(Self::unimplemented_error("get_or_create_key"))
     }
 
-    fn get_key(&self, _key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+    fn get_key(&self, _key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>> {
         Err(Self::unimplemented_error("get_key"))
     }
 
-    fn delete_key(&self, _key_id: &[u8; DEK_SIZE]) -> Result<()> {
+    fn delete_key(&self, _key_id: &[u8; DB_KEY_LEN]) -> Result<()> {
         Err(Self::unimplemented_error("delete_key"))
     }
 }
@@ -83,7 +84,7 @@ mod tests {
     #[test]
     fn all_operations_fail_loudly_until_implemented() {
         let p = WinKeychainProvider::new("MyApp.VaultCredentials");
-        let id = [0u8; DEK_SIZE];
+        let id = [0u8; DB_KEY_LEN];
         assert!(p.get_or_create_key(&id).is_err());
         assert!(p.get_key(&id).is_err());
         assert!(p.delete_key(&id).is_err());

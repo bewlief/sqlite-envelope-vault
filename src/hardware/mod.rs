@@ -27,7 +27,7 @@
 //! 给该类型加一个全平台可见的文档壳，而不是在此处写死路径。
 //!
 //! Linux TPM 2.0 与 macOS Secure Enclave 尚未实现，仅在
-//! [`crate::envelope::hardware_providers`] 中保留标识位。
+//! [`hardware_providers`] 中保留标识位。
 
 mod mac_keychain;
 mod mock;
@@ -41,9 +41,25 @@ pub use mock::MockHardwareProvider;
 #[cfg(target_os = "windows")]
 pub use win_keychain::WinKeychainProvider;
 
-use crate::envelope::DEK_SIZE;
 use crate::error::Result;
+use crate::keys_file::DB_KEY_LEN;
 use zeroize::Zeroizing;
+
+/// 硬件槽的 Provider 字节取值。
+///
+/// 从 `envelope.rs` 搬到这里（2026-12-12）：这些标识描述的是**硬件提供商**，
+/// 不是信封格式。它们原先住在 envelope 里只是因为旧格式的 Slot 2 要把
+/// provider 字节写进信封头；新格式的硬件槽与密码槽、恢复槽同构
+/// （格式规范 §12.1），槽里不再有 provider 字段，所以这个常量集合
+/// 属于 `hardware` 模块自己。
+pub mod hardware_providers {
+    pub const NONE: u8 = 0;
+    pub const TPM2: u8 = 1;
+    pub const APPLE_KEYCHAIN: u8 = 2;
+    pub const WIN_DPAPI: u8 = 3;
+    pub const SECURE_ENCLAVE: u8 = 4;
+    pub const CUSTOM: u8 = 255;
+}
 
 /// 硬件安全密钥提供商。
 ///
@@ -55,7 +71,7 @@ use zeroize::Zeroizing;
 ///   [`VaultError::HardwareKeyNotFound`](crate::error::VaultError::HardwareKeyNotFound)，
 ///   而不是静默生成新密钥——否则会把"换机器打开"误判成"密钥丢失"。
 pub trait HardwareProvider: Send + Sync {
-    /// 提供商标识，取值见 [`crate::envelope::hardware_providers`]。
+    /// 提供商标识，取值见 [`hardware_providers`]。
     ///
     /// 该字节写入信封头 Slot 2 的 Provider 字段，用于打开时校验提供商是否匹配。
     fn provider_id(&self) -> u8;
@@ -64,13 +80,13 @@ pub trait HardwareProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// 取回 `key_id` 对应的密钥；不存在时生成并封存一把新密钥。
-    fn get_or_create_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>>;
+    fn get_or_create_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>>;
 
     /// 仅取回已存在的密钥，不存在则报错。
-    fn get_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>>;
+    fn get_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>>;
 
     /// 从硬件安全存储中销毁密钥。
-    fn delete_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<()>;
+    fn delete_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<()>;
 }
 
 /// 把字节串编码为小写十六进制字符串。

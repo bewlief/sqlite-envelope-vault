@@ -9,15 +9,16 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 use rand::RngCore;
 use zeroize::Zeroizing;
 
+use super::hardware_providers;
 use super::HardwareProvider;
-use crate::envelope::{hardware_providers, DEK_SIZE};
 use crate::error::{Result, VaultError};
+use crate::keys_file::DB_KEY_LEN;
 
 /// 内部共享状态，便于克隆后仍指向同一份存储。
 #[derive(Default)]
 struct MockState {
     /// key_id 的十六进制表示 -> 密钥。
-    keys: HashMap<String, Zeroizing<[u8; DEK_SIZE]>>,
+    keys: HashMap<String, Zeroizing<[u8; DB_KEY_LEN]>>,
     /// 置真时所有读取操作失败，模拟芯片不可用。
     fail_read: bool,
     /// 置真时返回被篡改的密钥，模拟密钥损坏。
@@ -79,7 +80,7 @@ impl MockHardwareProvider {
     }
 
     /// 密钥是否已存在于模拟存储中。
-    pub fn has_key(&self, key_id: &[u8; DEK_SIZE]) -> bool {
+    pub fn has_key(&self, key_id: &[u8; DB_KEY_LEN]) -> bool {
         self.read_state()
             .map(|s| s.keys.contains_key(&super::to_hex(key_id)))
             .unwrap_or(false)
@@ -103,9 +104,12 @@ impl MockHardwareProvider {
     }
 
     /// 篡改开关打开时翻转首字节，用于验证上层的验签熔断。
-    fn maybe_tamper(key: &Zeroizing<[u8; DEK_SIZE]>, tamper: bool) -> Zeroizing<[u8; DEK_SIZE]> {
+    fn maybe_tamper(
+        key: &Zeroizing<[u8; DB_KEY_LEN]>,
+        tamper: bool,
+    ) -> Zeroizing<[u8; DB_KEY_LEN]> {
         // 数组是 Copy，这里显式解引用拷出，避免 Zeroizing 外层克隆带来的类型歧义。
-        let mut out: [u8; DEK_SIZE] = **key;
+        let mut out: [u8; DB_KEY_LEN] = **key;
         if tamper {
             out[0] ^= 0xff;
         }
@@ -122,7 +126,7 @@ impl HardwareProvider for MockHardwareProvider {
         self.name
     }
 
-    fn get_or_create_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+    fn get_or_create_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>> {
         let mut state = self
             .state
             .write()
@@ -137,14 +141,14 @@ impl HardwareProvider for MockHardwareProvider {
             return Ok(Self::maybe_tamper(existing, state.tamper_key));
         }
 
-        let mut new_key = [0u8; DEK_SIZE];
+        let mut new_key = [0u8; DB_KEY_LEN];
         rand::thread_rng().fill_bytes(&mut new_key);
         let key = Zeroizing::new(new_key);
         state.keys.insert(hex, key.clone());
         Ok(key)
     }
 
-    fn get_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+    fn get_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>> {
         let state = self.read_state()?;
 
         if state.fail_read {
@@ -158,7 +162,7 @@ impl HardwareProvider for MockHardwareProvider {
         Ok(Self::maybe_tamper(existing, state.tamper_key))
     }
 
-    fn delete_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<()> {
+    fn delete_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<()> {
         let mut state = self
             .state
             .write()
@@ -175,7 +179,7 @@ mod tests {
     #[test]
     fn get_or_create_is_idempotent() {
         let p = MockHardwareProvider::mock_keychain();
-        let id = [0x11u8; DEK_SIZE];
+        let id = [0x11u8; DB_KEY_LEN];
         let a = p.get_or_create_key(&id).unwrap();
         let b = p.get_or_create_key(&id).unwrap();
         assert_eq!(&*a, &*b, "同一 key_id 必须返回同一把密钥");
@@ -184,7 +188,7 @@ mod tests {
     #[test]
     fn get_key_reports_missing_without_creating() {
         let p = MockHardwareProvider::mock_keychain();
-        let id = [0x22u8; DEK_SIZE];
+        let id = [0x22u8; DB_KEY_LEN];
         assert!(matches!(
             p.get_key(&id),
             Err(VaultError::HardwareKeyNotFound)
@@ -195,7 +199,7 @@ mod tests {
     #[test]
     fn fail_read_blocks_access() {
         let p = MockHardwareProvider::mock_keychain();
-        let id = [0x33u8; DEK_SIZE];
+        let id = [0x33u8; DB_KEY_LEN];
         p.get_or_create_key(&id).unwrap();
 
         p.set_fail_read(true);
@@ -209,7 +213,7 @@ mod tests {
     #[test]
     fn tamper_flag_corrupts_returned_key() {
         let p = MockHardwareProvider::mock_keychain();
-        let id = [0x44u8; DEK_SIZE];
+        let id = [0x44u8; DB_KEY_LEN];
         let clean = p.get_or_create_key(&id).unwrap();
 
         p.set_tamper_key(true);
@@ -220,7 +224,7 @@ mod tests {
     #[test]
     fn delete_removes_key() {
         let p = MockHardwareProvider::mock_keychain();
-        let id = [0x55u8; DEK_SIZE];
+        let id = [0x55u8; DB_KEY_LEN];
         p.get_or_create_key(&id).unwrap();
         assert!(p.has_key(&id));
 
@@ -232,7 +236,7 @@ mod tests {
     fn clones_share_state() {
         let p = MockHardwareProvider::mock_keychain();
         let handle = p.clone();
-        let id = [0x66u8; DEK_SIZE];
+        let id = [0x66u8; DB_KEY_LEN];
 
         p.get_or_create_key(&id).unwrap();
         assert!(handle.has_key(&id), "克隆体必须看到同一份存储");
@@ -241,7 +245,7 @@ mod tests {
     #[test]
     fn clear_resets_everything() {
         let p = MockHardwareProvider::mock_keychain();
-        let id = [0x77u8; DEK_SIZE];
+        let id = [0x77u8; DB_KEY_LEN];
         p.get_or_create_key(&id).unwrap();
         p.set_fail_read(true);
 

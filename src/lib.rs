@@ -26,13 +26,12 @@ pub mod vault;
 pub mod vfs;
 
 pub use envelope::{
-    flags, hardware_providers, Envelope, HardwareSlotInfo, HEADER_SIZE, LOGICAL_PAGE_SIZE,
-    PHYSICAL_PAGE_SIZE,
+    flags, Envelope, HardwareSlotInfo, HEADER_SIZE, LOGICAL_PAGE_SIZE, PHYSICAL_PAGE_SIZE,
 };
 pub use error::{Result, VaultError};
 pub use hardware::{
-    HardwareProvider, KeychainProvider, MacKeychainProvider, MockHardwareProvider,
-    PlatformKeychainProvider,
+    hardware_providers, HardwareProvider, KeychainProvider, MacKeychainProvider,
+    MockHardwareProvider, PlatformKeychainProvider,
 };
 // Windows 凭据管理器提供商仅在 Windows 上存在（当前为未实现骨架）。
 #[cfg(target_os = "windows")]

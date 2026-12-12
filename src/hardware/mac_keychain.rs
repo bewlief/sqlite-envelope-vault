@@ -22,8 +22,9 @@ use super::{to_hex, HardwareProvider};
 // from_hex 仅原生后端解码钥匙串文本时需要。
 #[cfg(all(target_os = "macos", feature = "keychain"))]
 use super::from_hex;
-use crate::envelope::{hardware_providers, DEK_SIZE};
+use super::hardware_providers;
 use crate::error::{Result, VaultError};
+use crate::keys_file::DB_KEY_LEN;
 
 /// 原生 keyring 后端使用的 service 名。
 #[cfg(all(target_os = "macos", feature = "keychain"))]
@@ -51,7 +52,7 @@ pub struct MacKeychainProvider {
     /// 或别名，唯一的办法是 build script 发 cfg alias，
     /// 为这一处引入构建步骤不划算。
     #[cfg(not(all(target_os = "macos", feature = "keychain")))]
-    fallback_store: Arc<RwLock<HashMap<String, Zeroizing<[u8; DEK_SIZE]>>>>,
+    fallback_store: Arc<RwLock<HashMap<String, Zeroizing<[u8; DB_KEY_LEN]>>>>,
 }
 
 impl std::fmt::Debug for MacKeychainProvider {
@@ -102,7 +103,7 @@ impl MacKeychainProvider {
     }
 
     /// 由 key_id 派生钥匙串账户名。
-    fn account_for_key_id(&self, key_id: &[u8; DEK_SIZE]) -> String {
+    fn account_for_key_id(&self, key_id: &[u8; DB_KEY_LEN]) -> String {
         format!("vault-key-{}", to_hex(key_id))
     }
 
@@ -116,7 +117,7 @@ impl MacKeychainProvider {
 
     /// 原生后端：从 macOS Keychain 读取密钥；不存在时返回 `None`。
     #[cfg(all(target_os = "macos", feature = "keychain"))]
-    fn native_get(account: &str) -> Result<Option<Zeroizing<[u8; DEK_SIZE]>>> {
+    fn native_get(account: &str) -> Result<Option<Zeroizing<[u8; DB_KEY_LEN]>>> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, account)
             .map_err(|e| VaultError::HardwareError(format!("macOS Keychain 初始化失败: {}", e)))?;
 
@@ -125,13 +126,13 @@ impl MacKeychainProvider {
                 let bytes = from_hex(&hex_str).ok_or_else(|| {
                     VaultError::HardwareError("钥匙串中存在损坏的非十六进制数据".into())
                 })?;
-                if bytes.len() != DEK_SIZE {
+                if bytes.len() != DB_KEY_LEN {
                     return Err(VaultError::HardwareError(format!(
                         "钥匙串密钥长度不满足 {} 字节",
-                        DEK_SIZE
+                        DB_KEY_LEN
                     )));
                 }
-                let mut key = [0u8; DEK_SIZE];
+                let mut key = [0u8; DB_KEY_LEN];
                 key.copy_from_slice(&bytes);
                 Ok(Some(Zeroizing::new(key)))
             }
@@ -145,7 +146,7 @@ impl MacKeychainProvider {
 
     /// 原生后端：把密钥封存进 macOS Keychain。
     #[cfg(all(target_os = "macos", feature = "keychain"))]
-    fn native_set(account: &str, key: &Zeroizing<[u8; DEK_SIZE]>) -> Result<()> {
+    fn native_set(account: &str, key: &Zeroizing<[u8; DB_KEY_LEN]>) -> Result<()> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, account)
             .map_err(|e| VaultError::HardwareError(format!("macOS Keychain 初始化失败: {}", e)))?;
         entry
@@ -183,7 +184,7 @@ impl HardwareProvider for MacKeychainProvider {
         }
     }
 
-    fn get_or_create_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+    fn get_or_create_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>> {
         let account = self.account_for_key_id(key_id);
 
         #[cfg(all(target_os = "macos", feature = "keychain"))]
@@ -191,7 +192,7 @@ impl HardwareProvider for MacKeychainProvider {
             if let Some(key) = Self::native_get(&account)? {
                 return Ok(key);
             }
-            let mut new_key = [0u8; DEK_SIZE];
+            let mut new_key = [0u8; DB_KEY_LEN];
             rand::thread_rng().fill_bytes(&mut new_key);
             let key = Zeroizing::new(new_key);
             Self::native_set(&account, &key)?;
@@ -207,7 +208,7 @@ impl HardwareProvider for MacKeychainProvider {
             if let Some(existing) = store.get(&account) {
                 return Ok(Zeroizing::new(**existing));
             }
-            let mut new_key = [0u8; DEK_SIZE];
+            let mut new_key = [0u8; DB_KEY_LEN];
             rand::thread_rng().fill_bytes(&mut new_key);
             let key = Zeroizing::new(new_key);
             store.insert(account, key.clone());
@@ -215,7 +216,7 @@ impl HardwareProvider for MacKeychainProvider {
         }
     }
 
-    fn get_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<Zeroizing<[u8; DEK_SIZE]>> {
+    fn get_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<Zeroizing<[u8; DB_KEY_LEN]>> {
         let account = self.account_for_key_id(key_id);
 
         #[cfg(all(target_os = "macos", feature = "keychain"))]
@@ -233,7 +234,7 @@ impl HardwareProvider for MacKeychainProvider {
         }
     }
 
-    fn delete_key(&self, key_id: &[u8; DEK_SIZE]) -> Result<()> {
+    fn delete_key(&self, key_id: &[u8; DB_KEY_LEN]) -> Result<()> {
         let account = self.account_for_key_id(key_id);
 
         #[cfg(all(target_os = "macos", feature = "keychain"))]
@@ -274,18 +275,18 @@ mod tests {
     #[test]
     fn account_name_is_stable_per_key_id() {
         let p = MacKeychainProvider::new("com.example.app.vault");
-        let id = [0xabu8; DEK_SIZE];
+        let id = [0xabu8; DB_KEY_LEN];
         assert_eq!(p.account_for_key_id(&id), p.account_for_key_id(&id));
         assert_ne!(
             p.account_for_key_id(&id),
-            p.account_for_key_id(&[0xcdu8; DEK_SIZE])
+            p.account_for_key_id(&[0xcdu8; DB_KEY_LEN])
         );
     }
 
     #[test]
     fn get_or_create_is_idempotent() {
         let p = MacKeychainProvider::new("com.example.app.vault.test");
-        let id = [0x11u8; DEK_SIZE];
+        let id = [0x11u8; DB_KEY_LEN];
         let a = p.get_or_create_key(&id).unwrap();
         let b = p.get_or_create_key(&id).unwrap();
         assert_eq!(*a, *b);
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn get_key_reports_missing_without_creating() {
         let p = MacKeychainProvider::new("com.example.app.vault.test2");
-        let id = [0x22u8; DEK_SIZE];
+        let id = [0x22u8; DB_KEY_LEN];
         assert!(matches!(
             p.get_key(&id),
             Err(VaultError::HardwareKeyNotFound)
@@ -315,7 +316,7 @@ mod tests {
     #[test]
     fn delete_then_get_reports_missing() {
         let p = MacKeychainProvider::new("com.example.app.vault.test3");
-        let id = [0x33u8; DEK_SIZE];
+        let id = [0x33u8; DB_KEY_LEN];
         p.get_or_create_key(&id).unwrap();
         p.delete_key(&id).unwrap();
         assert!(matches!(

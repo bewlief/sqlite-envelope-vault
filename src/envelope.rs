@@ -170,20 +170,10 @@ pub mod flags {
     pub const HW_ACTIVE: u8 = 0b0000_0100;
 }
 
-/// Slot 2 的 Provider 字节取值。
-pub mod hardware_providers {
-    pub const NONE: u8 = 0;
-    pub const TPM2: u8 = 1;
-    pub const APPLE_KEYCHAIN: u8 = 2;
-    pub const WIN_DPAPI: u8 = 3;
-    pub const SECURE_ENCLAVE: u8 = 4;
-    pub const CUSTOM: u8 = 255;
-}
-
 /// 硬件槽位元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareSlotInfo {
-    /// 提供商标识，取值见 [`hardware_providers`]。
+    /// 提供商标识，取值见 [`crate::hardware::hardware_providers`]。
     pub provider: u8,
     /// 硬件侧密钥标识。
     pub key_id: [u8; 32],
@@ -1479,7 +1469,7 @@ mod tests {
         Envelope::bind_hardware_key(
             &path,
             "pw",
-            hardware_providers::APPLE_KEYCHAIN,
+            crate::hardware::hardware_providers::APPLE_KEYCHAIN,
             &key_id,
             &hw_kek,
         )
@@ -1491,7 +1481,10 @@ mod tests {
         let info = Envelope::get_hardware_slot_info(&header)
             .unwrap()
             .expect("应已激活");
-        assert_eq!(info.provider, hardware_providers::APPLE_KEYCHAIN);
+        assert_eq!(
+            info.provider,
+            crate::hardware::hardware_providers::APPLE_KEYCHAIN
+        );
         assert_eq!(info.key_id, key_id);
         assert!(Envelope::unlock_with_hardware(&header, &hw_kek).is_ok());
 
