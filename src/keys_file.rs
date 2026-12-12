@@ -27,6 +27,9 @@
 
 use std::ops::Range;
 
+use argon2::{Algorithm, Argon2, Params, Version};
+use zeroize::Zeroizing;
+
 // ---------------------------------------------------------------------------
 // 规范常量（逐条对应 docs/specs/vault-keys-format-v1.md）
 // ---------------------------------------------------------------------------
@@ -72,15 +75,33 @@ pub const SLOT_ID_RECOVERY: u8 = 2;
 /// 规范 §4：硬件槽。用户已确认保留；语义见规范 §12.1。
 pub const SLOT_ID_HARDWARE: u8 = 3;
 
-/// 规范 §3.2：Argon2id 的解析期硬性拒绝阈值。
+/// 规范 §3.2：Argon2id 的**解析期**硬性拒绝阈值。
 ///
 /// 这些必须在**任何 KDF 之前**校验 —— 否则攻击者能用一份畸形文件强迫
 /// 受害者跑一次昂贵且注定失败的派生。阈值挡得住超限值，挡不住阈值内的
 /// 抬高，后者由规范 §5.1 把 KDF 参数绑进 AAD 来解决。
-const ARGON2_MAX_MEMORY_KIB: u32 = 512 * 1024; // 512 MiB
-const ARGON2_MAX_ITERATIONS: u32 = 10;
-const ARGON2_MAX_LANES: u32 = 8;
-const ARGON2_REQUIRED_OUT_LEN: u32 = 32;
+///
+/// 带 `PARSE_MAX_` 前缀是为了与下面的创建期界限区分：并行度在创建期上限是
+/// [`MAX_LANES`]（4），在解析期拒绝阈值是 8，两个都叫 `MAX_LANES` 迟早搞错。
+pub const PARSE_MAX_MEMORY_KIB: u32 = 512 * 1024; // 512 MiB
+pub const PARSE_MAX_ITERATIONS: u32 = 10;
+pub const PARSE_MAX_LANES: u32 = 8;
+
+/// 规范 §3.2：Argon2id 的**创建期**界限。
+///
+/// 与解析期阈值方向相反：解析期挡「太激进导致 DoS」，创建期挡「实现者
+/// 把安全参数调低」。两者不可互替 —— 一份内存 1 MiB 的文件能通过解析期
+/// 阈值，但作为口令派生太弱。
+pub const MIN_MEMORY_KIB: u32 = 64 * 1024; // 64 MiB
+pub const MIN_ITERATIONS: u32 = 3;
+/// 并行度上限。规范 §3.2：「按 CPU 核数选择，但上限为 4」。
+pub const MAX_LANES: u32 = 4;
+
+/// 规范 §3.2：KEK 输出长度。两个方向都要求恰好 32。
+pub const REQUIRED_OUT_LEN: u32 = 32;
+
+/// KEK 长度，与 [`REQUIRED_OUT_LEN`] 同值，供类型签名使用。
+pub const KEK_LEN: usize = 32;
 
 /// 规范 §3：算法标识。
 const KDF_ALGORITHM_ARGON2ID: u8 = 1;
@@ -200,14 +221,32 @@ pub enum KeysFileError {
     SizeMismatch { found: usize, expected: usize },
     /// A7：未知的 KDF 标识或参数版本。
     UnknownKdf { algorithm: u8, version: u8 },
-    /// A8–A11：Argon2id 参数超出规范 §3.2 的硬性拒绝阈值。
+    /// A8–A11：Argon2id 参数超出规范 §3.2 的**解析期**硬性拒绝阈值。
     ///
-    /// 这条检查必须在任何 KDF 之前完成。
+    /// 这条检查必须在任何 KDF 之前完成。挡的是「攻击者用畸形文件强迫受害者
+    /// 跑昂贵计算」。
     KdfParamOutOfRange {
         parameter: &'static str,
         found: u32,
         limit: u32,
     },
+    /// 创建期：Argon2id 参数**低于**规范 §3.2 的下限。
+    ///
+    /// 与 [`Self::KdfParamOutOfRange`] 方向相反 —— 那个挡太激进（DoS），
+    /// 这个挡太弱（不安全）。两者不可互替。
+    KdfParamTooWeak {
+        parameter: &'static str,
+        found: u32,
+        minimum: u32,
+    },
+    /// Argon2id 库本身拒绝参数或计算失败。
+    ///
+    /// 属于防御性分支：`validate_for_creation` 已经挡掉了本实现认识的所有
+    /// 弱参数组合，所以走到这里意味着库的约束比本规范的更严（例如
+    /// `memory_kib` 与 `lanes` 的比例要求）。**当前无测试直接覆盖** ——
+    /// 构造它需要一组「通过本规范校验但被 Argon2 拒绝」的参数，
+    /// 那依赖库的内部约束，钉住它会让测试随库版本变化而脆。
+    KdfError { reason: String },
     /// A12：未知的 AEAD 或 MAC 算法标识。
     UnknownAlgorithm { field: &'static str, found: u8 },
     /// A13：未知的 `slot_version`。
@@ -255,6 +294,15 @@ impl std::fmt::Display for KeysFileError {
                 f,
                 "Argon2id 参数 {parameter}={found} 超出硬性上限 {limit}；在执行 KDF 之前拒绝"
             ),
+            Self::KdfParamTooWeak {
+                parameter,
+                found,
+                minimum,
+            } => write!(
+                f,
+                "Argon2id 参数 {parameter}={found} 低于安全下限 {minimum}；拒绝以此参数创建金库"
+            ),
+            Self::KdfError { reason } => write!(f, "Argon2id 派生失败：{reason}"),
             Self::UnknownAlgorithm { field, found } => {
                 write!(f, "未知的算法标识：{field}={found}")
             }
@@ -321,38 +369,161 @@ const fn is_known_slot_id(slot_id: u8) -> bool {
     )
 }
 
-/// 规范 §3.2 的四条硬性拒绝阈值。
+/// 规范 §3.2 的四条**解析期**硬性拒绝阈值（A8–A11）。
+///
+/// 在 `KeysFile::parse` 里调用，因此先于任何 KDF。
 fn check_argon2_bounds(kdf: &KdfParams) -> Result<(), KeysFileError> {
-    if kdf.memory_kib > ARGON2_MAX_MEMORY_KIB {
+    if kdf.memory_kib > PARSE_MAX_MEMORY_KIB {
         return Err(KeysFileError::KdfParamOutOfRange {
             parameter: "memory_kib",
             found: kdf.memory_kib,
-            limit: ARGON2_MAX_MEMORY_KIB,
+            limit: PARSE_MAX_MEMORY_KIB,
         });
     }
-    if kdf.iterations > ARGON2_MAX_ITERATIONS {
+    if kdf.iterations > PARSE_MAX_ITERATIONS {
         return Err(KeysFileError::KdfParamOutOfRange {
             parameter: "iterations",
             found: kdf.iterations,
-            limit: ARGON2_MAX_ITERATIONS,
+            limit: PARSE_MAX_ITERATIONS,
         });
     }
-    if kdf.lanes > ARGON2_MAX_LANES {
+    if kdf.lanes > PARSE_MAX_LANES {
         return Err(KeysFileError::KdfParamOutOfRange {
             parameter: "lanes",
             found: kdf.lanes,
-            limit: ARGON2_MAX_LANES,
+            limit: PARSE_MAX_LANES,
         });
     }
     // out_len 是「必须等于」而非「不得超过」，所以单独一条。
-    if kdf.out_len != ARGON2_REQUIRED_OUT_LEN {
+    if kdf.out_len != REQUIRED_OUT_LEN {
         return Err(KeysFileError::KdfParamOutOfRange {
             parameter: "out_len",
             found: kdf.out_len,
-            limit: ARGON2_REQUIRED_OUT_LEN,
+            limit: REQUIRED_OUT_LEN,
         });
     }
     Ok(())
+}
+
+impl KdfParams {
+    /// 规范 §3.2 的推荐参数。
+    ///
+    /// 内存与迭代取**下限**（64 MiB / 3 轮），因为提高它们是用抗暴力破解
+    /// 强度换响应速度，那属于安全取舍而非默认该做的事；要调应由调用方显式
+    /// 构造 [`KdfParams`] 并自己承担后果。
+    ///
+    /// 并行度按 CPU 核数取，但不超过 [`MAX_LANES`]。
+    #[must_use]
+    pub fn recommended() -> Self {
+        // available_parallelism 失败属于意外，回退到 1 道是安全的（只是慢）。
+        // 这里用 unwrap_or 而非 unwrap：它提供回退值而不是 panic。
+        //
+        // NonZeroUsize 保证 >= 1，所以不必再挡下界；先 min 到 MAX_LANES
+        // 再 as u32 是无损的（值 <= 4）。多一层 usize::try_from 会被
+        // clippy::useless_conversion 拦下 —— get() 本来就返回 usize。
+        let lanes = std::thread::available_parallelism()
+            .map(|n| n.get().min(MAX_LANES as usize) as u32)
+            .unwrap_or(1);
+
+        Self {
+            algorithm: KDF_ALGORITHM_ARGON2ID,
+            version: KDF_VERSION_1,
+            memory_kib: MIN_MEMORY_KIB,
+            iterations: MIN_ITERATIONS,
+            lanes,
+            out_len: REQUIRED_OUT_LEN,
+        }
+    }
+
+    /// 校验这组参数能否用于**创建**金库（规范 §3.2 的下限）。
+    ///
+    /// 与解析期阈值方向相反：那里挡「太激进导致 DoS」，这里挡「太弱不安全」。
+    ///
+    /// [`derive_kek`] 内部也会调用它 —— 派生入口不能指望调用方先查，
+    /// 静默用弱参数派生比报错危险得多。
+    pub fn validate_for_creation(&self) -> Result<(), KeysFileError> {
+        // 先确认算法标识是自己认识的那个。否则 algorithm=2 会被当成
+        // Argon2id 跑，派生出一个语义错误却看起来正常的 KEK。
+        if self.algorithm != KDF_ALGORITHM_ARGON2ID || self.version != KDF_VERSION_1 {
+            return Err(KeysFileError::UnknownKdf {
+                algorithm: self.algorithm,
+                version: self.version,
+            });
+        }
+        if self.memory_kib < MIN_MEMORY_KIB {
+            return Err(KeysFileError::KdfParamTooWeak {
+                parameter: "memory_kib",
+                found: self.memory_kib,
+                minimum: MIN_MEMORY_KIB,
+            });
+        }
+        if self.iterations < MIN_ITERATIONS {
+            return Err(KeysFileError::KdfParamTooWeak {
+                parameter: "iterations",
+                found: self.iterations,
+                minimum: MIN_ITERATIONS,
+            });
+        }
+        // 并行度在创建期是「上限」而非「下限」：道数越多越快但吃更多内存，
+        // 超过 4 道没有安全收益。0 道非法，所以这里同时挡上下两端。
+        if self.lanes < 1 || self.lanes > MAX_LANES {
+            return Err(KeysFileError::KdfParamTooWeak {
+                parameter: "lanes",
+                found: self.lanes,
+                minimum: MAX_LANES,
+            });
+        }
+        if self.out_len != REQUIRED_OUT_LEN {
+            return Err(KeysFileError::KdfParamTooWeak {
+                parameter: "out_len",
+                found: self.out_len,
+                minimum: REQUIRED_OUT_LEN,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 从凭据派生 KEK（规范 §3.1）。
+///
+/// `credential` 是主密码或恢复码的文本形式；`salt` 必须来自对应密钥槽，
+/// **每槽独立**，同口令的不同金库因此不会得到同一个 KEK。
+///
+/// 返回值包裹在 [`Zeroizing`] 中，作用域退出即从内存清零。
+///
+/// # 错误
+///
+/// - 参数不满足创建期下限，或算法标识不认识 → [`KeysFileError::KdfParamTooWeak`]
+///   / [`KeysFileError::UnknownKdf`]
+/// - Argon2id 库本身拒绝参数或计算失败 → [`KeysFileError::KdfError`]
+pub fn derive_kek(
+    params: &KdfParams,
+    credential: &str,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; KEK_LEN]>, KeysFileError> {
+    // 派生入口自己查下限，不指望调用方先查。
+    params.validate_for_creation()?;
+
+    let argon2_params = Params::new(
+        params.memory_kib,
+        params.iterations,
+        params.lanes,
+        Some(usize::try_from(params.out_len).unwrap_or(KEK_LEN)),
+    )
+    .map_err(|e| KeysFileError::KdfError {
+        reason: e.to_string(),
+    })?;
+
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
+
+    let mut kek = [0u8; KEK_LEN];
+    argon2
+        .hash_password_into(credential.as_bytes(), salt, &mut kek)
+        .map_err(|e| KeysFileError::KdfError {
+            reason: e.to_string(),
+        })?;
+
+    Ok(Zeroizing::new(kek))
 }
 
 // ---------------------------------------------------------------------------
