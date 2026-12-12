@@ -191,7 +191,9 @@ Vault UUID
 
 原子替换与持久化语义必须按目标平台分别验证，不能假设一套实现覆盖所有平台：
 
-macOS：普通 fsync() 被记录为不可靠，需要使用 F_FULLSYNC fcntl 才能保证数据到达存储介质。目录同步在部分文件系统上语义不完整。故障注入测试必须覆盖 F_FULLSYNC 路径，并验证 rename 前后断电的恢复行为。
+macOS：普通 fsync() 被记录为不可靠，需要使用 F_FULLFSYNC fcntl 才能保证数据到达存储介质。目录同步在部分文件系统上语义不完整。故障注入测试必须覆盖 F_FULLFSYNC 路径，并验证 rename 前后断电的恢复行为。
+
+> **修订（2026-12-12，阶段 3e 实现时发现）**：本段原文两处写作 `F_FULLSYNC`，该符号在 Darwin 上**不存在**。真实名字是 `F_FULLFSYNC`（两个 S），值 51，依据 macOS SDK `usr/include/sys/fcntl.h:260`：`#define F_FULLFSYNC 51  /* fsync + ask the drive to flush to the media */`；`libc` 0.2.191 同样以 `F_FULLFSYNC: c_int = 51` 导出。已按头文件纠正，`docs/specs/vault-keys-format-v1.md` §10.1 的平台差异表同步纠正。阶段 6 的故障注入测试请按纠正后的名字执行。
 Linux：验证 rename 前后目录 fsync 的崩溃恢复行为；确认使用的文件系统（ext4、xfs、btrfs 等）对 rename + 目录同步的持久化保证。
 Windows：验证 ReplaceFile 或等效原语的失败回滚行为；确认 FlushFileBuffers 与目录同步的可用性及语义差异。
 “阶段 6”的故障注入测试必须按平台分别执行，并记录每个平台上的实际恢复结果，而非仅在单一开发平台上验证。

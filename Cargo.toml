@@ -111,6 +111,25 @@ csv = "1.4.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", optional = true, features = ["apple-native"] }
 
+# `fcntl(F_FULLFSYNC)` 的绑定（design.md §5.1）。
+#
+# 必要性：标准库没有暴露 fcntl，而 macOS 上 `fsync()` 不保证数据到达存储
+# 介质 —— 只有 F_FULLFSYNC 会额外要求驱动器把缓存刷下去。原子替换协议里
+# 「临时文件已同步」这一步若用普通 fsync，断电后可能拿到一个**结构合法但
+# 内容陈旧**的 vault.keys，那比报错更糟。
+#
+# 替代方案已否决：把常量 51 硬编码进本 crate。写错一个 fcntl 命令号不会
+# 编译失败，只会静默执行另一个命令（或返回 EINVAL 被当成成功），
+# 而这类错误在单元测试里完全不可见。
+#
+# 维护状态与安全影响：libc 是 Rust 生态的标准 FFI 绑定 crate，已在
+# Cargo.lock 里以 0.2.191 存在（rusqlite/sqlite-vfs 的传递依赖），
+# 因此改成直接依赖**不新增下载、不新增编译时间、不抬升任何版本**。
+# 它自身无 unsafe 关键路径；本 crate 唯一的 unsafe 是 keys_store.rs 里
+# 那一处 fcntl 调用，安全不变量写在调用点旁边。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # 属性测试：喂随机/畸形输入验证「绝不 panic」与「畸形文件绝不被当成合法库打开」。
 # 仅 dev-dependency —— 不进运行时、不进发布产物的依赖树。

@@ -417,7 +417,7 @@ vault.keys 一起恢复；它解决的是文件配对错误，不是防回滚。
 
 | 平台 | 要求 |
 |---|---|
-| macOS | 普通 `fsync()` 被记录为不可靠，需 `F_FULLSYNC` fcntl |
+| macOS | 普通 `fsync()` 被记录为不可靠，需 `F_FULLFSYNC` fcntl（值 51） |
 | Linux | 验证 rename 前后目录 fsync 的崩溃恢复；确认文件系统语义 |
 | Windows | 验证 `ReplaceFile` 或等效原语的失败回滚；确认 `FlushFileBuffers` 语义 |
 
