@@ -1,0 +1,559 @@
+//! `vault.keys` 密钥元数据文件的二进制格式（阶段 3a：结构层）。
+//!
+//! 规范来源：`docs/specs/vault-keys-format-v1.md`（冻结草案 v1）。
+//! 本模块只实现该规范的**结构层**：字节布局、解析、序列化，以及规范 §7
+//! 阶段 A 的全部拒绝路径（A1–A14）。
+//!
+//! # 本模块不做什么
+//!
+//! 不含任何密码学：
+//!
+//! - Argon2id 派生（阶段 3b）
+//! - AEAD 包装/解包（阶段 3c）
+//! - 头部 HMAC 的**验证**（阶段 3d）
+//!
+//! `header_mac` 在这里只作为 32 字节被搬运。这是规范 §6.1 的直接后果：
+//! MAC 密钥由 DB_KEY 经 HKDF 派生，所以**解包 DB_KEY 之前算不出期望值**，
+//! 在 `parse` 里校验它既不可能也无意义。
+//!
+//! # 为什么解析器不依赖「这里长度够」的推理
+//!
+//! 输入是攻击者可控的文件。用私有的 `take` 辅助函数做每一次切片，让越界在
+//! 构造上不可能，而不是靠「上面已经查过长度了」这种局部论证 —— 后者在一次
+//! 重排之后就失效，且失效时表现为 panic 而不是错误。
+//!
+//! （`take` 是私有的，所以这里不写成 rustdoc 链接：那会触发
+//! `private_doc_links` 警告，而 `--document-private-items` 并非默认开启。）
+
+use std::ops::Range;
+
+// ---------------------------------------------------------------------------
+// 规范常量（逐条对应 docs/specs/vault-keys-format-v1.md）
+// ---------------------------------------------------------------------------
+
+/// 规范 §3：文件标识。8 字节，与旧格式的 `b"SEC_SQL4"` 区分开 ——
+/// 共用 magic 会让「拿旧文件当新文件解析」静默通过。
+pub const MAGIC: &[u8; 8] = b"SEVVAULT";
+
+/// 规范 §3：当前格式版本。
+pub const FORMAT_VERSION: u16 = 1;
+
+/// 规范 §3：固定头部长度。
+pub const HEADER_LEN: usize = 52;
+
+/// 规范 §4：每条槽记录的长度。
+pub const SLOT_LEN: usize = 92;
+
+/// 规范 §6：尾部认证码长度（HMAC-SHA-256）。
+pub const MAC_LEN: usize = 32;
+
+/// 规范 §2：硬拒绝阈值。超过此长度立即拒绝，**在读任何字段之前** ——
+/// 它是唯一不需要信任文件内容的检查。
+pub const MAX_FILE_SIZE: usize = 4096;
+
+/// 规范 §2：`slot_count` 上界。
+///
+/// **等于已定义的槽种类数（3），不是任意留出的余量。** 这一点曾被写错成 8，
+/// 由测试发现：A14 要求 slot_id「互不重复且均已知」，而已知 id 只有 1/2/3，
+/// 所以 A14 本身就把 slot_count 封顶在 3 —— 上界写 8 是一档永远无法满足的
+/// 死容量，只会让「声称 8 个槽」的文件通过 A5 却在 A14 撞墙。
+///
+/// 未来新增槽类型的空间来自 `format_version` 与 `slot_version`，
+/// **不是**来自允许未知 id：对密钥文件而言严格拒绝更安全 ——
+/// 一个解析器不认识的凭据槽若被静默忽略，用户的某条恢复路径就隐形了。
+pub const MAX_SLOTS: u8 = 3;
+
+/// 规范 §4：主密码槽。
+pub const SLOT_ID_PASSWORD: u8 = 1;
+
+/// 规范 §4：恢复码槽。
+pub const SLOT_ID_RECOVERY: u8 = 2;
+
+/// 规范 §4：硬件槽。用户已确认保留；语义见规范 §12.1。
+pub const SLOT_ID_HARDWARE: u8 = 3;
+
+/// 规范 §3.2：Argon2id 的解析期硬性拒绝阈值。
+///
+/// 这些必须在**任何 KDF 之前**校验 —— 否则攻击者能用一份畸形文件强迫
+/// 受害者跑一次昂贵且注定失败的派生。阈值挡得住超限值，挡不住阈值内的
+/// 抬高，后者由规范 §5.1 把 KDF 参数绑进 AAD 来解决。
+const ARGON2_MAX_MEMORY_KIB: u32 = 512 * 1024; // 512 MiB
+const ARGON2_MAX_ITERATIONS: u32 = 10;
+const ARGON2_MAX_LANES: u32 = 8;
+const ARGON2_REQUIRED_OUT_LEN: u32 = 32;
+
+/// 规范 §3：算法标识。
+const KDF_ALGORITHM_ARGON2ID: u8 = 1;
+const KDF_VERSION_1: u8 = 1;
+const AEAD_ALGORITHM_XCHACHA20_POLY1305: u8 = 1;
+const MAC_ALGORITHM_HMAC_SHA256: u8 = 1;
+const SLOT_VERSION_1: u8 = 1;
+
+// ---------------------------------------------------------------------------
+// 头部字段偏移（规范 §3 的表格）
+// ---------------------------------------------------------------------------
+
+const OFF_MAGIC: usize = 0;
+const OFF_FORMAT_VERSION: usize = 8;
+const OFF_HEADER_LEN: usize = 10;
+const OFF_SLOT_COUNT: usize = 11;
+const OFF_VAULT_UUID: usize = 12;
+const OFF_GENERATION: usize = 28;
+const OFF_KDF_ALGORITHM: usize = 32;
+const OFF_KDF_VERSION: usize = 33;
+const OFF_ARGON2_MEMORY_KIB: usize = 34;
+const OFF_ARGON2_ITERATIONS: usize = 38;
+const OFF_ARGON2_LANES: usize = 42;
+const OFF_ARGON2_OUT_LEN: usize = 46;
+const OFF_AEAD_ALGORITHM: usize = 50;
+const OFF_MAC_ALGORITHM: usize = 51;
+
+/// 槽记录内部偏移（规范 §4，相对槽首）。
+const SLOT_OFF_ID: usize = 0;
+const SLOT_OFF_VERSION: usize = 1;
+const SLOT_OFF_SALT: usize = 4;
+const SLOT_OFF_NONCE: usize = 20;
+const SLOT_OFF_WRAPPED: usize = 44;
+
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 24;
+/// 32 字节 DB_KEY 密文 + 16 字节 Poly1305 tag。
+const WRAPPED_LEN: usize = 48;
+
+// ---------------------------------------------------------------------------
+// 公开类型
+// ---------------------------------------------------------------------------
+
+/// 一个 `vault.keys` 文件的完整结构。
+///
+/// 字段全部公开：这是格式的忠实表示，隐藏字段只会迫使调用方为了构造
+/// 测试数据而绕道。密码学操作（3b/3c/3d）在这之上另加方法。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysFile {
+    /// 规范 §3：绑定数据库与密钥文件，16 字节。
+    pub vault_uuid: [u8; 16],
+    /// 规范 §3：代数，自 0 起单调递增。
+    ///
+    /// **不用于信任判定** —— 规范 §5 明确「不应仅靠 Generation 数字判断
+    /// 文件是否可信」。它只用于诊断与迁移判断。
+    pub generation: u32,
+    /// 规范 §3：KDF 标识与参数。创建后不可变更。
+    pub kdf: KdfParams,
+    /// 规范 §4：槽记录。
+    pub slots: Vec<KeySlot>,
+    /// 规范 §6：尾部认证码。本模块只搬运，**不验证**。
+    pub header_mac: [u8; 32],
+}
+
+/// 规范 §3：Argon2id 的标识与资源参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfParams {
+    /// `1` = Argon2id。
+    pub algorithm: u8,
+    /// 参数布局版本。
+    pub version: u8,
+    /// 内存，单位 KiB。
+    pub memory_kib: u32,
+    /// 迭代次数。
+    pub iterations: u32,
+    /// 并行道数。
+    pub lanes: u32,
+    /// 输出长度，必须为 32。
+    pub out_len: u32,
+}
+
+/// 规范 §4：一个凭据槽。三个槽（密码 / 恢复 / 硬件）在此**完全同构** ——
+/// 这是有意的：硬件槽也是「包装凭据」而非派生输入，所以解析逻辑不必为它开特例。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySlot {
+    /// `1` = 密码，`2` = 恢复，`3` = 硬件。
+    pub slot_id: u8,
+    /// 槽布局版本。换包装算法会改这个而不动 `format_version`。
+    pub version: u8,
+    /// 该槽独立的 Argon2id 盐。
+    pub salt: [u8; SALT_LEN],
+    /// XChaCha20-Poly1305 nonce。**每槽独立，同密钥下不得复用**。
+    pub nonce: [u8; NONCE_LEN],
+    /// 包装后的 DB_KEY：32 字节密文 + 16 字节 tag。
+    pub wrapped: [u8; WRAPPED_LEN],
+}
+
+/// 规范 §7 阶段 A 的拒绝类别。
+///
+/// 每条都携带足够定位问题的上下文，但**不含任何秘密** —— 错误信息会进日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeysFileError {
+    /// A1：文件超过 [`MAX_FILE_SIZE`]。
+    TooLarge { size: usize, limit: usize },
+    /// A2：magic 不匹配。最常见的成因是拿旧格式文件来解析。
+    MagicMismatch,
+    /// A3：未知的 `format_version`。
+    UnsupportedVersion { found: u16, supported: u16 },
+    /// A4：`header_len` 不等于 [`HEADER_LEN`]。
+    HeaderLenMismatch { found: u8, expected: u8 },
+    /// A5：`slot_count` 超出 `1..=MAX_SLOTS`。
+    SlotCountOutOfRange { found: u8, max: u8 },
+    /// A6：文件长度不等于 `HEADER_LEN + SLOT_LEN × slot_count + MAC_LEN`。
+    ///
+    /// 截断与追加垃圾都落在这里 —— 规范 §7 要求「恰好等于」，使两者成为
+    /// 确定性拒绝，而不是解析到一半才发现长度不对。
+    SizeMismatch { found: usize, expected: usize },
+    /// A7：未知的 KDF 标识或参数版本。
+    UnknownKdf { algorithm: u8, version: u8 },
+    /// A8–A11：Argon2id 参数超出规范 §3.2 的硬性拒绝阈值。
+    ///
+    /// 这条检查必须在任何 KDF 之前完成。
+    KdfParamOutOfRange {
+        parameter: &'static str,
+        found: u32,
+        limit: u32,
+    },
+    /// A12：未知的 AEAD 或 MAC 算法标识。
+    UnknownAlgorithm { field: &'static str, found: u8 },
+    /// A13：未知的 `slot_version`。
+    UnknownSlotVersion { found: u8, expected: u8 },
+    /// A14：`slot_id` 重复。
+    DuplicateSlotId { slot_id: u8 },
+    /// A14：`slot_id` 不是已知的 `1` / `2` / `3`。
+    UnknownSlotId { found: u8 },
+}
+
+impl std::fmt::Display for KeysFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { size, limit } => {
+                write!(f, "vault.keys 文件过大：{size} 字节，上限 {limit} 字节")
+            }
+            Self::MagicMismatch => write!(f, "vault.keys magic 不匹配，不是本格式文件"),
+            Self::UnsupportedVersion { found, supported } => {
+                write!(
+                    f,
+                    "不支持的 vault.keys 格式版本 {found}（本实现为 {supported}）"
+                )
+            }
+            Self::HeaderLenMismatch { found, expected } => {
+                write!(f, "vault.keys 头部长度 {found}，应为 {expected}")
+            }
+            Self::SlotCountOutOfRange { found, max } => {
+                write!(f, "vault.keys 密钥槽数量 {found} 超出范围 1..={max}")
+            }
+            Self::SizeMismatch { found, expected } => write!(
+                f,
+                "vault.keys 长度 {found} 字节，应为 {expected} 字节（文件被截断或追加了垃圾）"
+            ),
+            Self::UnknownKdf { algorithm, version } => {
+                write!(
+                    f,
+                    "未知的 KDF 标识：algorithm={algorithm} version={version}"
+                )
+            }
+            Self::KdfParamOutOfRange {
+                parameter,
+                found,
+                limit,
+            } => write!(
+                f,
+                "Argon2id 参数 {parameter}={found} 超出硬性上限 {limit}；在执行 KDF 之前拒绝"
+            ),
+            Self::UnknownAlgorithm { field, found } => {
+                write!(f, "未知的算法标识：{field}={found}")
+            }
+            Self::UnknownSlotVersion { found, expected } => {
+                write!(f, "未知的密钥槽版本 {found}（本实现为 {expected}）")
+            }
+            Self::DuplicateSlotId { slot_id } => write!(f, "密钥槽 id {slot_id} 重复"),
+            Self::UnknownSlotId { found } => write!(f, "未知的密钥槽 id {found}"),
+        }
+    }
+}
+
+impl std::error::Error for KeysFileError {}
+
+// ---------------------------------------------------------------------------
+// 内部辅助
+// ---------------------------------------------------------------------------
+
+/// 按规范 §2 计算给定槽数下的文件总长度。
+///
+/// 用 `as usize` 而非 `usize::from`：后者在 `const fn` 里尚不稳定
+/// （`From` 不是 const trait），而 `as` 转换可以。
+#[must_use]
+pub const fn file_size_for_slots(slot_count: u8) -> usize {
+    HEADER_LEN + SLOT_LEN * (slot_count as usize) + MAC_LEN
+}
+
+/// 取出 `[start, end)` 这段字节，越界即报错而不是 panic。
+///
+/// 这是本模块唯一的切片入口。畸形输入是攻击者可控的，所以越界必须表现为
+/// 一个错误类别，而不是运行时 panic。
+fn take(bytes: &[u8], range: Range<usize>) -> Result<&[u8], KeysFileError> {
+    // 先取出 end：`bytes.get(range)` 会移走 range，而 Range 不是 Copy。
+    let expected_end = range.end;
+    bytes.get(range).ok_or(KeysFileError::SizeMismatch {
+        found: bytes.len(),
+        expected: expected_end,
+    })
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, KeysFileError> {
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(take(bytes, offset..offset + 2)?);
+    Ok(u16::from_le_bytes(buf))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, KeysFileError> {
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(take(bytes, offset..offset + 4)?);
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], KeysFileError> {
+    let mut buf = [0u8; N];
+    buf.copy_from_slice(take(bytes, offset..offset + N)?);
+    Ok(buf)
+}
+
+/// 该 `slot_id` 是否为规范定义的已知槽。
+const fn is_known_slot_id(slot_id: u8) -> bool {
+    matches!(
+        slot_id,
+        SLOT_ID_PASSWORD | SLOT_ID_RECOVERY | SLOT_ID_HARDWARE
+    )
+}
+
+/// 规范 §3.2 的四条硬性拒绝阈值。
+fn check_argon2_bounds(kdf: &KdfParams) -> Result<(), KeysFileError> {
+    if kdf.memory_kib > ARGON2_MAX_MEMORY_KIB {
+        return Err(KeysFileError::KdfParamOutOfRange {
+            parameter: "memory_kib",
+            found: kdf.memory_kib,
+            limit: ARGON2_MAX_MEMORY_KIB,
+        });
+    }
+    if kdf.iterations > ARGON2_MAX_ITERATIONS {
+        return Err(KeysFileError::KdfParamOutOfRange {
+            parameter: "iterations",
+            found: kdf.iterations,
+            limit: ARGON2_MAX_ITERATIONS,
+        });
+    }
+    if kdf.lanes > ARGON2_MAX_LANES {
+        return Err(KeysFileError::KdfParamOutOfRange {
+            parameter: "lanes",
+            found: kdf.lanes,
+            limit: ARGON2_MAX_LANES,
+        });
+    }
+    // out_len 是「必须等于」而非「不得超过」，所以单独一条。
+    if kdf.out_len != ARGON2_REQUIRED_OUT_LEN {
+        return Err(KeysFileError::KdfParamOutOfRange {
+            parameter: "out_len",
+            found: kdf.out_len,
+            limit: ARGON2_REQUIRED_OUT_LEN,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 解析与序列化
+// ---------------------------------------------------------------------------
+
+impl KeysFile {
+    /// 按规范 §7 阶段 A 的顺序解析结构。
+    ///
+    /// **不做任何密码学**，也不验证 `header_mac`（见模块文档）。
+    /// 全部检查都在接触任何昂贵计算之前完成，所以阶段 A 失败时调用方
+    /// 不付出 KDF 成本。
+    ///
+    /// # 错误
+    ///
+    /// 返回 [`KeysFileError`] 的某个阶段 A 变体。每条对应用途明确，
+    /// 调用方可据此区分「文件损坏」「格式不认识」「参数被恶意抬高」。
+    pub fn parse(bytes: &[u8]) -> Result<Self, KeysFileError> {
+        // --- A1：硬拒绝阈值。唯一不需要信任文件内容的检查，所以最先做。
+        if bytes.len() > MAX_FILE_SIZE {
+            return Err(KeysFileError::TooLarge {
+                size: bytes.len(),
+                limit: MAX_FILE_SIZE,
+            });
+        }
+
+        // 长度不足以容纳头部时，任何字段读取都无意义。这一条不是规范里单列
+        // 的步骤，而是 A6「恰好等于」的自然下界：先挡住连头部都放不下的输入。
+        if bytes.len() < HEADER_LEN {
+            return Err(KeysFileError::SizeMismatch {
+                found: bytes.len(),
+                expected: HEADER_LEN,
+            });
+        }
+
+        // --- A2：magic ---
+        // 解引用 MAGIC：它是 `&[u8; 8]`，而 read_array 返回 `[u8; 8]`。
+        if read_array::<8>(bytes, OFF_MAGIC)? != *MAGIC {
+            return Err(KeysFileError::MagicMismatch);
+        }
+
+        // --- A3：格式版本 ---
+        let format_version = read_u16(bytes, OFF_FORMAT_VERSION)?;
+        if format_version != FORMAT_VERSION {
+            return Err(KeysFileError::UnsupportedVersion {
+                found: format_version,
+                supported: FORMAT_VERSION,
+            });
+        }
+
+        // --- A4：头部长度自描述 ---
+        let header_len = bytes[OFF_HEADER_LEN];
+        if header_len != HEADER_LEN as u8 {
+            return Err(KeysFileError::HeaderLenMismatch {
+                found: header_len,
+                expected: HEADER_LEN as u8,
+            });
+        }
+
+        // --- A5：槽数量范围 ---
+        let slot_count = bytes[OFF_SLOT_COUNT];
+        if slot_count == 0 || slot_count > MAX_SLOTS {
+            return Err(KeysFileError::SlotCountOutOfRange {
+                found: slot_count,
+                max: MAX_SLOTS,
+            });
+        }
+
+        // --- A6：长度必须恰好等于头部 + 槽区 + 认证码 ---
+        let expected_len = file_size_for_slots(slot_count);
+        if bytes.len() != expected_len {
+            return Err(KeysFileError::SizeMismatch {
+                found: bytes.len(),
+                expected: expected_len,
+            });
+        }
+
+        // 走到这里长度已被钉死为 52 + 92×slot_count + 32，后续所有读取都在
+        // 边界内；但 [`take`] 仍然逐次检查，不依赖这条推理。
+        let vault_uuid = read_array::<16>(bytes, OFF_VAULT_UUID)?;
+        let generation = read_u32(bytes, OFF_GENERATION)?;
+
+        // --- A7：KDF 标识 ---
+        let kdf = KdfParams {
+            algorithm: bytes[OFF_KDF_ALGORITHM],
+            version: bytes[OFF_KDF_VERSION],
+            memory_kib: read_u32(bytes, OFF_ARGON2_MEMORY_KIB)?,
+            iterations: read_u32(bytes, OFF_ARGON2_ITERATIONS)?,
+            lanes: read_u32(bytes, OFF_ARGON2_LANES)?,
+            out_len: read_u32(bytes, OFF_ARGON2_OUT_LEN)?,
+        };
+        if kdf.algorithm != KDF_ALGORITHM_ARGON2ID || kdf.version != KDF_VERSION_1 {
+            return Err(KeysFileError::UnknownKdf {
+                algorithm: kdf.algorithm,
+                version: kdf.version,
+            });
+        }
+
+        // --- A8–A11：Argon2id 参数阈值。必须在任何 KDF 之前。 ---
+        check_argon2_bounds(&kdf)?;
+
+        // --- A12：算法标识 ---
+        let aead_algorithm = bytes[OFF_AEAD_ALGORITHM];
+        if aead_algorithm != AEAD_ALGORITHM_XCHACHA20_POLY1305 {
+            return Err(KeysFileError::UnknownAlgorithm {
+                field: "aead_algorithm",
+                found: aead_algorithm,
+            });
+        }
+        let mac_algorithm = bytes[OFF_MAC_ALGORITHM];
+        if mac_algorithm != MAC_ALGORITHM_HMAC_SHA256 {
+            return Err(KeysFileError::UnknownAlgorithm {
+                field: "mac_algorithm",
+                found: mac_algorithm,
+            });
+        }
+
+        // --- 槽区：A13 先对所有槽查版本，A14 再查 id ---
+        // 两轮而非一轮，是为了让错误类别对应规范的步骤编号：
+        // 一个「版本错且 id 也错」的文件应报 UnknownSlotVersion（A13 在前）。
+        let slots_offset = HEADER_LEN;
+        for i in 0..slot_count {
+            let base = slots_offset + SLOT_LEN * usize::from(i);
+            let version = bytes[base + SLOT_OFF_VERSION];
+            if version != SLOT_VERSION_1 {
+                return Err(KeysFileError::UnknownSlotVersion {
+                    found: version,
+                    expected: SLOT_VERSION_1,
+                });
+            }
+        }
+
+        let mut slots = Vec::with_capacity(usize::from(slot_count));
+        let mut seen: Vec<u8> = Vec::with_capacity(usize::from(slot_count));
+        for i in 0..slot_count {
+            let base = slots_offset + SLOT_LEN * usize::from(i);
+            let slot_id = bytes[base + SLOT_OFF_ID];
+
+            if !is_known_slot_id(slot_id) {
+                return Err(KeysFileError::UnknownSlotId { found: slot_id });
+            }
+            if seen.contains(&slot_id) {
+                return Err(KeysFileError::DuplicateSlotId { slot_id });
+            }
+            seen.push(slot_id);
+
+            slots.push(KeySlot {
+                slot_id,
+                version: bytes[base + SLOT_OFF_VERSION],
+                salt: read_array::<SALT_LEN>(bytes, base + SLOT_OFF_SALT)?,
+                nonce: read_array::<NONCE_LEN>(bytes, base + SLOT_OFF_NONCE)?,
+                wrapped: read_array::<WRAPPED_LEN>(bytes, base + SLOT_OFF_WRAPPED)?,
+            });
+        }
+
+        let mac_offset = HEADER_LEN + SLOT_LEN * usize::from(slot_count);
+        let header_mac = read_array::<MAC_LEN>(bytes, mac_offset)?;
+
+        Ok(Self {
+            vault_uuid,
+            generation,
+            kdf,
+            slots,
+            header_mac,
+        })
+    }
+
+    /// 序列化为规范 §2 的三段布局。
+    ///
+    /// 不做校验：调用方若构造出 `slots` 为空或超过 [`MAX_SLOTS`] 的实例，
+    /// 产物会被 [`Self::parse`] 拒绝。那是调用方的错误，不是这里该静默
+    /// 修正或 panic 的事。
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(file_size_for_slots(self.slots.len() as u8));
+
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.push(HEADER_LEN as u8);
+        out.push(self.slots.len() as u8);
+        out.extend_from_slice(&self.vault_uuid);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.push(self.kdf.algorithm);
+        out.push(self.kdf.version);
+        out.extend_from_slice(&self.kdf.memory_kib.to_le_bytes());
+        out.extend_from_slice(&self.kdf.iterations.to_le_bytes());
+        out.extend_from_slice(&self.kdf.lanes.to_le_bytes());
+        out.extend_from_slice(&self.kdf.out_len.to_le_bytes());
+        out.push(AEAD_ALGORITHM_XCHACHA20_POLY1305);
+        out.push(MAC_ALGORITHM_HMAC_SHA256);
+
+        for slot in &self.slots {
+            out.push(slot.slot_id);
+            out.push(slot.version);
+            out.extend_from_slice(&0u16.to_le_bytes()); // reserved，规范 §4
+            out.extend_from_slice(&slot.salt);
+            out.extend_from_slice(&slot.nonce);
+            out.extend_from_slice(&slot.wrapped);
+        }
+
+        out.extend_from_slice(&self.header_mac);
+        out
+    }
+}

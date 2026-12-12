@@ -18,6 +18,7 @@ pub mod envelope;
 pub mod error;
 #[path = "hardware/mod.rs"]
 pub mod hardware;
+pub mod keys_file;
 pub mod recovery;
 pub mod vault;
 pub mod vfs;

@@ -66,6 +66,13 @@ failed_checks=()
 # 通用函数
 # ---------------------------------------------------------------------------
 
+# SC2329（"此函数从未被调用"）在此是**假阳性**，定向抑制并说明理由：
+# 本函数通过下面那行 trap 间接调用，而 main 末尾会 `trap - ERR` 清掉 trap
+# （理由见那里的注释）。shellcheck 的静态分析追踪不到「先装 trap、后清 trap」
+# 这条路径，于是认为 on_error 没有调用点。
+# 它确实会被调用 —— 任何未被 `|| record_failure` 接住的失败都会走到这里。
+# 按 75 号规则 §2：定向 disable 必须带具体理由，故写在此处而非全局禁用。
+# shellcheck disable=SC2329
 on_error() {
     local exit_code=$?
     local line_number="${1:-unknown}"
@@ -343,7 +350,13 @@ main() {
         check_sev_help || record_failure "sev -help 冒烟"
     fi
 
+    # 汇总的返回码就是本脚本的退出码（pre-commit 与文档都依赖它：
+    # 0 放行、非 0 阻止）。先关掉 ERR trap：「有检查未通过」是**预期结果**，
+    # 不该被 trap 报成「意外失败」—— 那行误导性的错误会让人以为脚本自己坏了，
+    # 而不是去修真正的红项。这个 bug 是 2026-12-12 全档跑红时撞出来的。
+    trap - ERR
     print_summary
+    exit $?
 }
 
 main "$@"
