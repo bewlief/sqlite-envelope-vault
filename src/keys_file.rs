@@ -966,11 +966,37 @@ impl KeysFile {
 
     /// 序列化为规范 §2 的三段布局。
     ///
-    /// 不做校验：调用方若构造出 `slots` 为空或超过 [`MAX_SLOTS`] 的实例，
-    /// 产物会被 [`Self::parse`] 拒绝。那是调用方的错误，不是这里该静默
-    /// 修正或 panic 的事。
-    #[must_use]
-    pub fn serialize(&self) -> Vec<u8> {
+    /// **写出前校验**：产物必须能被 [`Self::parse`] 读回。不校验的话，
+    /// `slots` 为空或超过 [`MAX_SLOTS`] 的实例会序列化出一份永远打不开的
+    /// 文件，而且不报错 —— 直到下次打开才暴露。
+    ///
+    /// # 这条决定取代了阶段 3a 的原注释
+    ///
+    /// 原注释写的是「不做校验……那是调用方的错误」。当时 `serialize()` 没有
+    /// 生产调用方，把责任推给调用方是合理的。阶段 3e 引入
+    /// [`crate::keys_store::KeysStore::store`] 之后它不再成立：推给调用方意味着
+    /// 每次非法内容都要先写出一份临时文件、做完 F_FULLFSYNC、再在回读验证时
+    /// 失败 —— 白做一次 I/O，而且依赖调用方记得走 `store`。
+    /// `serialize()` 是公开方法，任何直接调用它的新代码都会静默拿到坏字节。
+    ///
+    /// 校验放在这里，非法内容在触碰文件系统之前就被挡住。这与阶段 3e 为签名
+    /// 定下的是同一条原则的另一半：**调用方没有机会跳过校验**，正如
+    /// 没有机会跳过验证。
+    ///
+    /// 校验覆盖两个方向，缺一不可：
+    /// - 创建期下限（[`KdfParams::validate_for_creation`]）：挡住弱参数；
+    /// - 解析期上限（`check_argon2_bounds`）：挡住会被 `parse` 拒绝的过激参数。
+    ///
+    /// 只查下限堵不住后者：`memory_kib = PARSE_MAX_MEMORY_KIB + 1` 能通过
+    /// `validate_for_creation`（它只比下限），却被 `parse` 的上限检查拒绝。
+    ///
+    /// # 错误
+    ///
+    /// 返回 [`KeysFileError`] 的阶段 A 类别，**顺序与 [`Self::parse`] 一致**，
+    /// 这样同一份非法内容在写出与读回两条路径上给出同一个错误。
+    pub fn serialize(&self) -> Result<Vec<u8>, KeysFileError> {
+        self.validate_content()?;
+
         let mut out = Vec::with_capacity(file_size_for_slots(self.slots.len() as u8));
 
         out.extend_from_slice(MAGIC);
@@ -998,7 +1024,60 @@ impl KeysFile {
         }
 
         out.extend_from_slice(&self.header_mac);
-        out
+        Ok(out)
+    }
+
+    /// 写出前校验：内容必须满足 [`Self::parse`] 的全部阶段 A 规则。
+    ///
+    /// 检查顺序与 `parse` 一致（槽数 → KDF → 槽版本 → 槽标识），这样同一份
+    /// 非法内容在写出与读回两条路径上给出同一个错误类别，调用方不必猜。
+    fn validate_content(&self) -> Result<(), KeysFileError> {
+        // A5：槽数。先查它 —— `parse` 也先查它，而且 `slots.len()` 一旦超过
+        // u8 上界，后面所有按 u8 计数的逻辑（含 `file_size_for_slots` 的入参）
+        // 都会失去意义。
+        let count = self.slots.len();
+        if count == 0 || count > usize::from(MAX_SLOTS) {
+            return Err(KeysFileError::SlotCountOutOfRange {
+                // `found` 字段宽度是 u8，装不下更大的计数。取 u8::MAX 作为
+                // 近似：数值不精确，但方向一定正确（必然超出上界），
+                // 而精确值需要把公开错误类型的字段加宽，代价大于收益。
+                found: u8::try_from(count).unwrap_or(u8::MAX),
+                max: MAX_SLOTS,
+            });
+        }
+
+        // A7–A11：KDF 标识、创建期下限、解析期上限。
+        self.kdf.validate_for_creation()?;
+        check_argon2_bounds(&self.kdf)?;
+
+        // A13：先对所有槽查版本，再进下一轮 —— 与 `parse` 相同的两轮结构，
+        // 让「版本错且标识也错」的内容在两条路径上都报 UnknownSlotVersion。
+        for slot in &self.slots {
+            if slot.version != SLOT_VERSION_1 {
+                return Err(KeysFileError::UnknownSlotVersion {
+                    found: slot.version,
+                    expected: SLOT_VERSION_1,
+                });
+            }
+        }
+
+        // A14：标识已知且不重复。
+        let mut seen: Vec<u8> = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            if !is_known_slot_id(slot.slot_id) {
+                return Err(KeysFileError::UnknownSlotId {
+                    found: slot.slot_id,
+                });
+            }
+            if seen.contains(&slot.slot_id) {
+                return Err(KeysFileError::DuplicateSlotId {
+                    slot_id: slot.slot_id,
+                });
+            }
+            seen.push(slot.slot_id);
+        }
+
+        Ok(())
     }
 
     /// 规范 §6：校验头部认证码。

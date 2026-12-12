@@ -171,7 +171,9 @@ impl KeysStore {
         let target = self.path.as_path();
         let dir = parent_dir(target)?;
 
-        let mut bytes = file.serialize();
+        // serialize 自带写出前校验：非法内容在触碰文件系统之前就被挡住，
+        // 不会先写出一份临时文件再在回读验证时失败。
+        let mut bytes = file.serialize()?;
         sign(&mut bytes, db_key, &file.vault_uuid)?;
 
         let tmp_path = temp_path_for(target);

@@ -213,7 +213,7 @@ fn parse_does_not_verify_the_header_mac() {
 fn serialize_then_parse_is_identity() {
     let bytes = valid_file(2);
     let kf = KeysFile::parse(&bytes).expect("parse");
-    let round = kf.serialize();
+    let round = kf.serialize().expect("serialize");
     assert_eq!(round, bytes, "往返后字节必须完全一致");
 }
 
@@ -222,7 +222,7 @@ fn serialize_produces_exactly_the_specified_length() {
     for n in [1u8, 2, 3] {
         let bytes = valid_file(n);
         let kf = KeysFile::parse(&bytes).expect("parse");
-        let out = kf.serialize();
+        let out = kf.serialize().expect("serialize");
         assert_eq!(
             out.len(),
             keys_file::file_size_for_slots(n),
@@ -476,7 +476,7 @@ fn slot_and_kdf_types_are_constructible() {
         slots: vec![slot],
         header_mac: MAC,
     };
-    let bytes = kf.serialize();
+    let bytes = kf.serialize().expect("serialize");
     assert_eq!(bytes.len(), keys_file::file_size_for_slots(1));
     let back = KeysFile::parse(&bytes).expect("往返");
     assert_eq!(back.vault_uuid, UUID);
