@@ -644,11 +644,24 @@ pub fn build_aad(
 }
 
 impl KeySlot {
-    /// 用给定 KEK 封装 DB_KEY，并生成本槽全新的 salt 与 nonce。
+    /// 用给定 KEK 封装 DB_KEY，并生成本槽全新的 nonce。
     ///
-    /// salt 与 nonce 由 CSPRNG 生成。规范 §3.3：「每个槽使用独立 nonce。
-    /// 不得复用同一密钥下的 nonce。」所以每次封装都重新生成，
-    /// 而不是让调用方传入 —— 传入就会有人传重复的。
+    /// # salt 由调用方选定，本方法**不改写**它
+    ///
+    /// salt 是 KEK 派生的输入（`derive_kek(params, credential, salt)`），
+    /// 而 KEK 又是本方法的输入。若这里重新生成 salt，调用方派生 KEK 时用的
+    /// salt 就与落盘的 salt 不是同一个，于是 unlock 侧「从文件读回 salt
+    /// 重新派生 KEK」必然对不上 —— 而 create 侧全程不报错，金库永久打不开。
+    ///
+    /// 这个缺陷是真实的：本方法原先确实改写 salt，而当时的接缝测试
+    /// `a_derived_kek_works_with_seal_and_open` 把同一个 KEK 传给 seal 和
+    /// open、从不从文件读回 salt 重新派生，所以它**假通过**了。
+    /// 由 `seal_must_not_rewrite_the_salt_the_kek_was_derived_from` 钉住。
+    ///
+    /// # nonce 相反，由 CSPRNG 生成
+    ///
+    /// 规范 §3.3：「每个槽使用独立 nonce。不得复用同一密钥下的 nonce。」
+    /// 它是每次封装的随机性，让调用方传入就会有人传重复的。
     ///
     /// `kdf` 只用于重建 AAD，**不参与派生**：KEK 是调用方已经持有的。
     pub fn seal(
@@ -660,7 +673,7 @@ impl KeySlot {
     ) -> Result<(), KeysFileError> {
         use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 
-        rand::thread_rng().fill_bytes(&mut self.salt);
+        // 只生成 nonce。salt 保持调用方选定的值 —— 理由见上面的文档。
         rand::thread_rng().fill_bytes(&mut self.nonce);
 
         let cipher = XChaCha20Poly1305::new(kek.into());

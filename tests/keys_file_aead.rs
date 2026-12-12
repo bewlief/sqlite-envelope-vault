@@ -200,24 +200,31 @@ fn seal_then_open_round_trips_the_db_key() {
 }
 
 #[test]
-fn seal_fills_salt_and_nonce() {
-    // 封装必须自己生成 salt 与 nonce，而不是留着零值 ——
-    // 全零 nonce 配合固定 KEK 会让两段明文产生相同密文。
+fn seal_fills_the_nonce_and_preserves_the_caller_salt() {
+    // nonce 必须自己生成，不能留着零值 —— 全零 nonce 配合固定 KEK
+    // 会让两段明文产生相同密文。
+    //
+    // salt 相反：它是 KEK 派生的输入，必须由调用方选定并**原样保留**。
+    // sealed_slot 传的是全零 salt，所以封装后它仍应是全零。
+    // 详见 seal_must_not_rewrite_the_salt_the_kek_was_derived_from。
     let slot = sealed_slot(keys_file::SLOT_ID_PASSWORD);
-    assert_ne!(slot.salt, [0u8; 16], "salt 必须是随机生成的");
+    assert_eq!(slot.salt, [0u8; 16], "seal 不得改写调用方选定的 salt");
     assert_ne!(slot.nonce, [0u8; 24], "nonce 必须是随机生成的");
     assert_ne!(slot.wrapped, [0u8; 48], "wrapped 必须是密文");
 }
 
 #[test]
-fn each_seal_uses_a_fresh_salt_and_nonce() {
+fn each_seal_uses_a_fresh_nonce() {
     // 规范 §3.3：「每个槽使用独立 nonce。不得复用同一密钥下的 nonce。」
-    // 同一 KEK 下封装两次，salt 与 nonce 都必须不同。
+    // 同一 KEK 下封装两次，nonce 必须不同。
+    //
+    // salt 不在这里断言：它现在由调用方选定，两次封装传同一个 salt 是
+    // 调用方的选择。salt 的独立性是**上层**的责任 —— Vault::create 要给
+    // 密码槽与恢复槽各生成一个独立 salt —— 不是 seal 的。
     let a = sealed_slot(keys_file::SLOT_ID_PASSWORD);
     let b = sealed_slot(keys_file::SLOT_ID_PASSWORD);
 
     assert_ne!(a.nonce, b.nonce, "同一 KEK 下 nonce 不得复用");
-    assert_ne!(a.salt, b.salt, "每次封装应使用新的 salt");
     assert_ne!(
         a.wrapped, b.wrapped,
         "即使明文与 KEK 相同，nonce 不同也应产生不同密文"
@@ -386,6 +393,58 @@ fn a_derived_kek_works_with_seal_and_open() {
     };
     slot.seal(&kek, &TEST_DB_KEY, &TEST_UUID, &kdf)
         .expect("封装应成功");
+
+    let recovered = slot.open(&kek, &TEST_UUID, &kdf).expect("解包应成功");
+    assert_eq!(recovered.as_ref(), &TEST_DB_KEY);
+}
+
+#[test]
+fn seal_must_not_rewrite_the_salt_the_kek_was_derived_from() {
+    // 上面那个接缝测试是**假通过**的：它把同一个 `kek` 传给 `seal` 和 `open`，
+    // 从不从文件里读回 salt 重新派生。所以即使 `seal` 改写了 salt，它也照样绿。
+    //
+    // 真实的凭据流程是两侧都要能对上：
+    //
+    //   create：调用方选定 salt → 由 (凭据, salt) 派生 KEK → 用 KEK 封装
+    //   unlock：从文件读回 salt → 由 (凭据, salt) **重新**派生 KEK → 解包
+    //
+    // 缺陷在第二侧：KEK 是 salt 的函数，所以 salt 一旦被 `seal` 改写，
+    // unlock 侧重新派生出的 KEK 就对不上，金库永久打不开 —— 而 create
+    // 侧全程不报错。
+    //
+    // 所以 salt 的归属必须是**调用方**：它是 KEK 派生的输入，不是封装的随机性。
+    // `seal` 的文档原先写「salt 与 nonce 由 CSPRNG 生成……传入就会有人传重复的」，
+    // 那个理由只对 nonce 成立。
+    //
+    // 判据：封装之后，文件里躺着的 salt 必须还是调用方选定的那个；
+    // 而用**封装前**派生的同一个 KEK 去解包必须成功 —— 后者等价于
+    // 「unlock 侧从文件读回 salt 重新派生」，因为 KEK 就是那个派生结果。
+    let kdf = params();
+    let salt = [0x7Eu8; 16];
+    let credential = "correct-horse-battery-staple";
+
+    let kek = keys_file::derive_kek(&kdf, credential, &salt).expect("派生应成功");
+
+    let mut slot = KeySlot {
+        slot_id: keys_file::SLOT_ID_PASSWORD,
+        version: 1,
+        salt,
+        nonce: [0u8; 24],
+        wrapped: [0u8; 48],
+    };
+    slot.seal(&kek, &TEST_DB_KEY, &TEST_UUID, &kdf)
+        .expect("封装应成功");
+
+    assert_eq!(
+        slot.salt, salt,
+        "seal 改写了调用方选定的 salt —— KEK 派生依赖它，改写等于让金库永久打不开"
+    );
+
+    // nonce 仍必须是 seal 生成的随机值，不能是调用方填的零值。
+    assert_ne!(
+        slot.nonce, [0u8; 24],
+        "nonce 必须由 seal 生成：同一密钥下复用 nonce 会摧毁 AEAD 的认证保证"
+    );
 
     let recovered = slot.open(&kek, &TEST_UUID, &kdf).expect("解包应成功");
     assert_eq!(recovered.as_ref(), &TEST_DB_KEY);
