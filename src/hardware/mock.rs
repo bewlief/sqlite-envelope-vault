@@ -1,7 +1,7 @@
 //! 用于自动化测试与故障注入的模拟硬件提供商。
 //!
 //! 真实芯片无法在 CI 中复现"生物识别被拒绝""芯片超时""密钥被篡改"这些路径，
-//! 因此本实现把故障开关暴露出来，让 [`crate::vault`] 的硬件分支可被测覆盖。
+//! 因此本实现把故障开关暴露出来，让 [`crate::vault_legacy`] 的硬件分支可被测覆盖。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard};

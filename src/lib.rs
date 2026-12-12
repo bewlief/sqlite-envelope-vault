@@ -22,7 +22,7 @@ pub mod hardware;
 pub mod keys_file;
 pub mod keys_store;
 pub mod recovery;
-pub mod vault;
+pub mod vault_legacy;
 pub mod vfs;
 
 pub use envelope::{
@@ -37,5 +37,5 @@ pub use hardware::{
 #[cfg(target_os = "windows")]
 pub use hardware::WinKeychainProvider;
 pub use recovery::RecoveryKey;
-pub use vault::Vault;
+pub use vault_legacy::Vault;
 pub use vfs::{ensure_vfs_registered, EncryptedVfs, KeyStore, VFS_NAME};

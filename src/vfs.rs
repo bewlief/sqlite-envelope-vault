@@ -325,7 +325,7 @@ fn open_file(path: &Path, access: OpenAccess) -> io::Result<File> {
 /// 进程内 DEK 存储，按规范化路径索引。
 ///
 /// VFS 层拿到的只是 SQLite 传进来的路径字符串，必须有一个地方把"这个路径的
-/// DEK 是什么"告诉它。本存储由 [`crate::vault::Vault`] 在解锁成功后写入，
+/// DEK 是什么"告诉它。本存储由 [`crate::vault_legacy::Vault`] 在解锁成功后写入，
 /// 连接关闭后由调用方显式 [`KeyStore::remove`] 清理。
 #[derive(Default)]
 pub struct KeyStore {

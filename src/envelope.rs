@@ -749,7 +749,7 @@ impl Envelope {
     /// |---|---|---|---|
     /// | 单次 [`Self::derive_kek`] | 61.8 ms | 60.8 | 88.3 |
     /// | 本方法端到端 | **128.7 ms** | 127.2 | 132.4 |
-    /// | [`Vault::create`](crate::vault::Vault::create) 端到端 | 130.4 ms | 128.4 | 134.8 |
+    /// | [`Vault::create`](crate::vault_legacy::Vault::create) 端到端 | 130.4 ms | 128.4 | 134.8 |
     ///
     /// **两次 Argon2id 派生占端到端的 96%**：一次解旧密码，一次包新密码。
     /// I/O 与块构造合计不到 4%。

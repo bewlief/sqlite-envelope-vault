@@ -1,7 +1,7 @@
 //! 硬件安全提供商抽象。
 //!
 //! 通过 [`HardwareProvider`] trait 把 Slot 2 的密钥存储与具体芯片/钥匙串实现解耦，
-//! 使上层 [`crate::vault`] 不依赖任何平台 API，并让 [`MockHardwareProvider`]
+//! 使上层 [`crate::vault_legacy`] 不依赖任何平台 API，并让 [`MockHardwareProvider`]
 //! 能够支撑单元测试与故障注入。
 //!
 //! # 平台支持
