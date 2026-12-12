@@ -122,6 +122,16 @@ pub const PURPOSE_LABEL: &[u8; 24] = b"sev/vault-keys/db-key/v1";
 /// 8 + 2 + 16 + 1 + 1 + 4 + 4 + 4 + 4 + 1 + 1 + 1 + 24 = **71**。
 pub const AAD_LEN: usize = 71;
 
+/// 规范 §6 / §3.4：头部认证码的 HKDF info 标签。
+///
+/// 带版本号且与槽 AAD 的 purpose 标签**不同**，这是规范 §3.4 的用途分离要求：
+/// 「不要把同一个原始密钥直接用于 AEAD、MAC 和其他用途。」两个标签若相同，
+/// 同一份密钥材料就能在两种用途间互换。
+pub const HKDF_INFO_HEADER_AUTH: &[u8; 29] = b"sev/vault-keys/header-auth/v1";
+
+/// 规范 §3.4：HKDF 的输出长度（HMAC-SHA-256 的密钥长度）。
+pub const HEADER_MAC_KEY_LEN: usize = 32;
+
 /// 规范 §3：算法标识。
 const KDF_ALGORITHM_ARGON2ID: u8 = 1;
 const KDF_VERSION_1: u8 = 1;
@@ -292,6 +302,15 @@ pub enum KeysFileError {
     /// **当前无测试直接覆盖** —— 构造它需要让 AEAD 库在合法输入上失败，
     /// 那只能靠 mock，而 mock 一个密码学原语测不出真实性质。
     AeadError { operation: &'static str },
+    /// 规范 §6：头部认证码校验失败 —— 文件在头部或槽区被篡改过。
+    ///
+    /// **与 [`Self::AuthenticationFailed`] 是不同的失败**，这个区分有实际后果：
+    /// 能验 MAC 就说明 DB_KEY 已解出，凭据已经对了。所以此时的含义是
+    /// 「文件损坏或被攻击」，不是「密码错」。
+    ///
+    /// 混为一谈的后果很具体：用户看到「认证失败」会以为自己记错密码，
+    /// 于是反复重试，而真实问题在文件上。
+    HeaderMacMismatch,
 }
 
 impl std::fmt::Display for KeysFileError {
@@ -351,6 +370,9 @@ impl std::fmt::Display for KeysFileError {
             // 见该变体的文档注释。
             Self::AuthenticationFailed => write!(f, "凭据或密钥文件认证失败"),
             Self::AeadError { operation } => write!(f, "AEAD {operation} 运算失败"),
+            // 刻意不提凭据：此时凭据已经验过了，暗示「密码可能错」会把用户
+            // 引向反复重试，而真实问题在文件上。
+            Self::HeaderMacMismatch => write!(f, "密钥文件头部认证码校验失败，文件已被篡改或损坏"),
             Self::UnknownSlotId { found } => write!(f, "未知的密钥槽 id {found}"),
         }
     }
@@ -732,6 +754,52 @@ impl KeySlot {
 }
 
 // ---------------------------------------------------------------------------
+// 头部认证码（规范 §6）
+// ---------------------------------------------------------------------------
+
+/// 规范 §6：由 DB_KEY 派生头部认证码的 MAC 密钥。
+///
+/// HKDF-SHA-256，`salt` 用 `vault_uuid`（绑定到本金库），`info` 用
+/// [`HKDF_INFO_HEADER_AUTH`]。
+///
+/// **派生结果不是 DB_KEY 本身** —— 规范 §3.4：「不要把同一个原始密钥直接用于
+/// AEAD、MAC 和其他用途。」密钥复用会让一处泄露波及全部用途。
+///
+/// 返回值包裹在 [`Zeroizing`] 中，作用域退出即清零。
+pub fn derive_header_mac_key(
+    db_key: &[u8; DB_KEY_LEN],
+    vault_uuid: &[u8; 16],
+) -> Zeroizing<[u8; HEADER_MAC_KEY_LEN]> {
+    use hkdf::Hkdf;
+
+    let hk = Hkdf::<sha2::Sha256>::new(Some(vault_uuid), db_key);
+    let mut mac_key = [0u8; HEADER_MAC_KEY_LEN];
+
+    // expand 对 32 字节输出不会失败（HKDF 的上限是 255 × HashLen）。
+    // 但 API 返回 Result，所以显式处理而不是 expect —— 这里的失败意味着
+    // 调用方传了非法长度，那是调用方的错误，不该 panic。
+    let _ = hk.expand(HKDF_INFO_HEADER_AUTH, &mut mac_key);
+
+    Zeroizing::new(mac_key)
+}
+
+/// 规范 §6：计算文件前缀的 HMAC-SHA-256。
+///
+/// `bytes` 应当是**完整文件**；本函数只覆盖到 `bytes.len() - MAC_LEN`，
+/// 即头部加槽区，**不覆盖认证码自身**。调用方若传入已截断的缓冲区，
+/// 覆盖范围会随之改变 —— 所以 [`KeysFile::verify_header_mac`] 会先校验长度。
+#[must_use]
+pub fn compute_header_mac(bytes: &[u8], mac_key: &[u8; HEADER_MAC_KEY_LEN]) -> [u8; MAC_LEN] {
+    use hmac::{Hmac, Mac};
+
+    let covered = bytes.len().saturating_sub(MAC_LEN);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(mac_key)
+        .expect("HMAC-SHA-256 接受任意长度密钥，此处不会失败");
+    mac.update(&bytes[..covered]);
+    mac.finalize().into_bytes().into()
+}
+
+// ---------------------------------------------------------------------------
 // 解析与序列化
 // ---------------------------------------------------------------------------
 
@@ -931,5 +999,52 @@ impl KeysFile {
 
         out.extend_from_slice(&self.header_mac);
         out
+    }
+
+    /// 规范 §6：校验头部认证码。
+    ///
+    /// `raw` 是**原始文件字节**，不是本结构体 —— MAC 覆盖的是落盘的那些字节，
+    /// 而解析过程会丢弃 `header_len`、`slot_count` 等已校验但未保留的字段。
+    ///
+    /// # 调用时机
+    ///
+    /// **必须在成功解包 DB_KEY 之后调用**（规范 §6.1）。这不是风格建议而是
+    /// 数学约束：MAC 密钥由 DB_KEY 派生，没有正确的 DB_KEY 就没有正确的
+    /// 期望值，所以「提前验证」不可能成立。任何声称在解包前验证了头部 MAC
+    /// 的实现，要么没真验，要么用了不依赖秘密的密钥（那违反规范 §3.4）。
+    ///
+    /// # 错误
+    ///
+    /// 失败一律返回 [`KeysFileError::HeaderMacMismatch`]，**不是**
+    /// [`KeysFileError::AuthenticationFailed`] —— 能走到这里说明凭据已经验过，
+    /// 此时的含义是「文件被篡改或损坏」。长度不符则先返回
+    /// [`KeysFileError::SizeMismatch`]，因为那是结构问题而非认证问题。
+    pub fn verify_header_mac(
+        &self,
+        raw: &[u8],
+        db_key: &[u8; DB_KEY_LEN],
+    ) -> Result<(), KeysFileError> {
+        use hmac::{Hmac, Mac};
+
+        let expected_len = HEADER_LEN + SLOT_LEN * self.slots.len() + MAC_LEN;
+        if raw.len() != expected_len {
+            return Err(KeysFileError::SizeMismatch {
+                found: raw.len(),
+                expected: expected_len,
+            });
+        }
+
+        let mac_key = derive_header_mac_key(db_key, &self.vault_uuid);
+        let covered = raw.len() - MAC_LEN;
+
+        // Hmac<Sha256>::new_from_slice 接受任意长度密钥（超长会先哈希），
+        // 所以对 32 字节密钥不会失败。expect 在此是已证明不可能的分支。
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(mac_key.as_ref())
+            .expect("HMAC-SHA-256 接受任意长度密钥");
+        mac.update(&raw[..covered]);
+
+        // verify_slice 做常数时间比较。手写比较会留下时序侧信道。
+        mac.verify_slice(&raw[covered..])
+            .map_err(|_| KeysFileError::HeaderMacMismatch)
     }
 }

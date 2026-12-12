@@ -55,6 +55,20 @@ sha2 = "0.10"
 rand = "0.8"
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
 
+# vault.keys 头部认证码（规范 §6）：MAC 用 HMAC-SHA-256，其密钥由 DB_KEY
+# 经 HKDF-SHA-256 派生。
+#
+# 为什么不用已有的 sha2 手写：
+#   - HMAC 有内/外两轮与密钥填充，写错会**静默削弱认证**而不报错；
+#   - 更实际的是 hmac 提供常数时间的 verify_slice。手写实现几乎不会想到
+#     用 ct_eq，而 MAC 比较天然暴露在时序侧信道下；
+#   - HKDF 的 expand 循环有 off-by-one 风险（RFC 5869）。
+#
+# 两者都是 RustCrypto，与已在用的 sha2 / chacha20poly1305 / argon2 同一组织，
+# 供应链姿态一致。
+hmac = "0.12"
+hkdf = "0.12"
+
 # `sev` 的 `-output` 序列化（sev-03 决定）。
 #
 # 必要性：`-output` 是 CLI 重构的核心交付物，不是可选特性，所以这两个是
