@@ -382,7 +382,10 @@ impl Vault {
         let db = match VaultDb::create(&self.db_path, &db_key, &identity) {
             Ok(db) => db,
             Err(e) => {
+                // create 之前已确认两个文件都不存在；失败时连刚创建/半创建的
+                // db 一起删，避免留下「有库无钥」的孤儿让重试撞 AlreadyExists。
                 let _ = fs::remove_file(&self.keys_path);
+                let _ = fs::remove_file(&self.db_path);
                 return Err(VaultError::Db(e));
             }
         };

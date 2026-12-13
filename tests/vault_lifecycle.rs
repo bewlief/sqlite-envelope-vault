@@ -593,9 +593,7 @@ fn unlocked_vault_debug_contains_no_64_hex_run() {
     );
     assert!(!debug.contains(PASSWORD), "Debug 不得包含口令");
     assert!(
-        !debug
-            .split_whitespace()
-            .any(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit())),
+        !contains_64_hex(&debug),
         "Debug 不得包含 64 位十六进制密钥材料: {debug}"
     );
 }
@@ -615,4 +613,85 @@ fn created_database_file_is_owner_only() {
         & 0o777;
 
     assert_eq!(mode, 0o600, "数据库文件权限应为 0600，实际 {mode:o}");
+}
+
+/// TEXT 类型的 vault_uuid 必须映射为 IdentityMalformed，而不是泄露 rusqlite 内部错误。
+#[test]
+fn malformed_identity_text_uuid_maps_to_identity_malformed() {
+    let dir = TempDir::create("bad-identity-text");
+    let unlocked = create(&dir);
+    unlocked
+        .connection()
+        .execute_batch("UPDATE vault_identity SET vault_uuid = 'not-a-blob'")
+        .expect("篡改身份表");
+    unlocked.lock();
+
+    let err = vault_in(&dir)
+        .unlock(PASSWORD)
+        .expect_err("TEXT uuid 必须失败");
+
+    assert!(
+        matches!(
+            err,
+            VaultError::Db(sqlite_envelope_vault::db::DbError::IdentityMalformed)
+        ),
+        "TEXT uuid 应映射为 IdentityMalformed，实际 {err:?}"
+    );
+}
+
+/// 负数 format_version 必须映射为 IdentityMalformed。
+#[test]
+fn malformed_identity_negative_version_maps_to_identity_malformed() {
+    let dir = TempDir::create("bad-identity-version");
+    let unlocked = create(&dir);
+    unlocked
+        .connection()
+        .execute_batch("UPDATE vault_identity SET format_version = -1")
+        .expect("篡改身份表");
+    unlocked.lock();
+
+    let err = vault_in(&dir).unlock(PASSWORD).expect_err("负版本必须失败");
+
+    assert!(
+        matches!(
+            err,
+            VaultError::Db(sqlite_envelope_vault::db::DbError::IdentityMalformed)
+        ),
+        "负版本应映射为 IdentityMalformed，实际 {err:?}"
+    );
+}
+
+/// keys 路径是目录时必须报 Keys(Io)，不能折叠成 NotFound。
+#[test]
+fn keys_path_directory_reports_io_not_not_found() {
+    let dir = TempDir::create("keys-is-dir");
+    fs::create_dir(dir.join("vault.keys")).expect("把 keys 做成目录");
+
+    let err = vault_in(&dir)
+        .unlock(PASSWORD)
+        .expect_err("目录不能当 keys");
+
+    assert!(
+        matches!(err, VaultError::Keys(_)),
+        "目录 keys 应报 Keys(Io)，而不是 NotFound；实际 {err:?}"
+    );
+}
+
+/// VaultError 的 source 链必须保留。
+#[test]
+fn vault_error_source_is_preserved() {
+    let err = VaultError::Keys(sqlite_envelope_vault::keys_store::KeysStoreError::Io(
+        std::io::Error::other("io"),
+    ));
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "Keys(Io) 必须保留 source"
+    );
+}
+
+/// 任意 64 位十六进制子串都视为密钥材料泄露。
+fn contains_64_hex(s: &str) -> bool {
+    s.as_bytes()
+        .windows(64)
+        .any(|w| w.iter().all(|b| b.is_ascii_hexdigit()))
 }

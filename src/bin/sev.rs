@@ -129,12 +129,22 @@ impl From<VaultError> for CliError {
         // `NotFound` 归到 `Io` 而不是 `Auth`：密钥文件不存在是**文件问题**，
         // 不是凭据问题。双文件布局下这是最常见的失败模式（库还在、密钥没了），
         // 退出码 3 才能让脚本去查文件系统而不是重试口令。
+        //
+        // 穷举所有变体：未来新增 `VaultError` 时编译器会强制这里做分类，
+        // 而不是靠通配把所有新错误静默归到 exit 3。
+        let message = e.to_string();
         match e {
-            VaultError::AuthenticationFailed => Self::Auth(e.to_string()),
-            // 弱口令是输入值不合法，属于用法错误；归到「文件问题」会让脚本
-            // 去查文件系统，而不是重新向用户要一个更强的口令。
-            VaultError::WeakPassword { .. } => Self::Usage(e.to_string()),
-            other => Self::Io(other.to_string()),
+            VaultError::AuthenticationFailed => Self::Auth(message),
+            VaultError::WeakPassword { .. } => Self::Usage(message),
+            VaultError::Keys(_)
+            | VaultError::Db(_)
+            | VaultError::Format(_)
+            | VaultError::AlreadyExists
+            | VaultError::NotFound
+            | VaultError::SlotMissing(_)
+            | VaultError::GenerationExhausted
+            | VaultError::InstanceLocked
+            | VaultError::Io(_) => Self::Io(message),
         }
     }
 }
@@ -553,22 +563,21 @@ fn read_password(source: &PasswordSource) -> Result<Zeroizing<String>, CliError>
             );
             Ok(p.clone())
         }
-        PasswordSource::Stdin => Ok(Zeroizing::new(read_stdin_line()?)),
+        PasswordSource::Stdin => read_stdin_line(),
     }
 }
 
 /// 从标准输入读取一行并去掉行尾换行。
-fn read_stdin_line() -> Result<String, CliError> {
+fn read_stdin_line() -> Result<Zeroizing<String>, CliError> {
     let mut line = String::new();
     io::stdin()
         .lock()
         .read_line(&mut line)
         .map_err(|e| CliError::Io(format!("读取标准输入失败: {}", e)))?;
-    Ok(trim_newline(&line))
-}
-
-fn trim_newline(s: &str) -> String {
-    s.trim_end_matches(['\n', '\r']).to_string()
+    // 原地截断，避免 trim 再分配第二份未清零的副本。
+    let keep = line.trim_end_matches(['\n', '\r']).len();
+    line.truncate(keep);
+    Ok(Zeroizing::new(line))
 }
 
 // ---------------------------------------------------------------------------
@@ -924,6 +933,16 @@ fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
             continue;
         }
 
+        // 预扫描看不到「脚本里先 CREATE、后 SELECT」的表：那些 SELECT 在
+        // 预扫描阶段 prepare 失败会被跳过。执行期兜底：已经写过一个结果集后，
+        // 再遇到返回列的语句，`-output` 必须拒绝。
+        if args.output.is_some() && wrote_result_set {
+            return Err(CliError::Usage(format!(
+                "-output 只支持单个结果集；本次 SQL 返回多个结果集{}",
+                incomplete_output_note(args)
+            )));
+        }
+
         // column_names 借用 stmt，必须先收集完再交给 emit_rows（它要 &mut）。
         let columns: Vec<String> = stmt.column_names().map(String::from).collect();
 
@@ -1003,6 +1022,9 @@ fn create_output_file(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
+        // 别名检查与打开之间仍有 TOCTOU；O_NOFOLLOW 让符号链接在 open 时
+        // 直接失败，而不是被跟随。
+        options.custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(path)?;
     #[cfg(unix)]
@@ -1066,8 +1088,8 @@ fn execute_sql(conn: &Connection, sql: &str) -> Result<(), CliError> {
 /// 「不处理字符串字面量与注释中的分号」，于是
 /// `INSERT INTO t VALUES('a;b')` 会被切成两条。
 ///
-/// 这**不是**完整的 SQL 解析器：它不做完整词法分析，只跟踪四种定界状态
-/// （单引号串、双引号标识符、`--` 行注释、`/* */` 块注释），并额外跟踪
+/// 这**不是**完整的 SQL 解析器：它不做完整词法分析，只跟踪单引号串、
+/// 双引号标识符、反引号标识符、`--` 行注释与 `/* */` 块注释，并额外跟踪
 /// `CREATE TRIGGER` 的 `BEGIN…END` 体（含 `CASE…END`），使触发器体内的
 /// 分号不被误当成语句边界。
 /// 已知的不足：块注释不嵌套（SQLite 本身也不嵌套）；`[]` 括号标识符
@@ -1080,6 +1102,7 @@ fn split_statements(sql: &str) -> Vec<&str> {
 
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
@@ -1135,10 +1158,18 @@ fn split_statements(sql: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
+        if in_backtick {
+            if c == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
 
         match c {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'-' if next == Some(b'-') => {
                 in_line_comment = true;
                 i += 2;
@@ -1168,20 +1199,22 @@ fn split_statements(sql: &str) -> Vec<&str> {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                let word = sql[word_start..i].to_ascii_uppercase();
-                match word.as_str() {
-                    "CREATE" => saw_create = true,
-                    "TRIGGER" if saw_create => in_trigger = true,
-                    "BEGIN" if in_trigger => trigger_body_depth += 1,
-                    "CASE" if trigger_body_depth > 0 => case_depth += 1,
-                    "END" if case_depth > 0 => case_depth -= 1,
-                    "END" if trigger_body_depth > 0 => {
-                        trigger_body_depth -= 1;
-                        if trigger_body_depth == 0 {
-                            in_trigger = false;
-                        }
+                let word = &sql[word_start..i];
+                if word.eq_ignore_ascii_case("CREATE") {
+                    saw_create = true;
+                } else if saw_create && word.eq_ignore_ascii_case("TRIGGER") {
+                    in_trigger = true;
+                } else if in_trigger && word.eq_ignore_ascii_case("BEGIN") {
+                    trigger_body_depth += 1;
+                } else if trigger_body_depth > 0 && word.eq_ignore_ascii_case("CASE") {
+                    case_depth += 1;
+                } else if case_depth > 0 && word.eq_ignore_ascii_case("END") {
+                    case_depth -= 1;
+                } else if trigger_body_depth > 0 && word.eq_ignore_ascii_case("END") {
+                    trigger_body_depth -= 1;
+                    if trigger_body_depth == 0 {
+                        in_trigger = false;
                     }
-                    _ => {}
                 }
                 continue;
             }

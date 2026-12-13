@@ -790,3 +790,29 @@ fn trigger_ddl_is_not_split_at_internal_semicolons() {
     let _ = fs::remove_file(path.with_extension("keys"));
     let _ = fs::remove_file(&path);
 }
+
+/// 预扫描看不到「脚本里先 CREATE、后 SELECT」的表。
+///
+/// 两个 SELECT 在预扫描阶段都会 prepare 失败并被跳过，`result_sets` 少计为 0；
+/// 执行期必须兜底拒绝第二个结果集，否则会写出 `[]\n[]\n` 这种非法 JSON。
+#[test]
+fn lazily_created_multiple_result_sets_with_output_are_rejected() {
+    let path = seed_vault("lazy-multi-result", "CREATE TABLE t(id INTEGER);");
+    let out = temp_path("lazy-multi-result-file", "json");
+
+    let (code, _stdout, err) = query_to(
+        &path,
+        "CREATE TABLE later(a INTEGER); SELECT * FROM later; SELECT * FROM later;",
+        &out,
+    );
+
+    assert_ne!(code, 0, "执行期发现多个结果集时必须拒绝，实际退出 0");
+    assert!(
+        err.contains("多结果集") || err.contains("多个结果集"),
+        "错误信息应点明多结果集，实际 stderr: {err}"
+    );
+
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(path.with_extension("keys"));
+    let _ = fs::remove_file(&path);
+}

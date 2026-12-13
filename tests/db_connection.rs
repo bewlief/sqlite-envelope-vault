@@ -269,3 +269,16 @@ fn db_error_display_and_source_are_meaningful() {
     let mismatched = DbError::IdentityMissing;
     assert!(mismatched.to_string().contains("vault_identity"));
 }
+
+/// DbError 的 source 链必须保留。
+#[test]
+fn db_error_source_is_preserved() {
+    let err = DbError::Permissions(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "denied",
+    ));
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "Permissions 必须保留 source"
+    );
+}

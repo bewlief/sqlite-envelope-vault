@@ -426,3 +426,54 @@ fn load_cleans_up_stale_temporary_key_files() {
 
     assert!(!stale.exists(), "load 必须清理陈旧的临时密钥文件副本");
 }
+
+/// 目录不可列举时，清理失败不得阻断可读的 vault.keys。
+#[cfg(unix)]
+#[test]
+fn load_succeeds_when_directory_listing_is_denied() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::create("list-denied");
+    let store = KeysStore::open(dir.join("vault.keys"));
+    store.store(&sample_file(0), &DB_KEY).expect("写入应成功");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o111)).expect("chmod dir");
+
+    let result = store.load(&DB_KEY);
+
+    assert!(
+        result.is_ok(),
+        "清理失败不应阻断可读的 vault.keys：{result:?}"
+    );
+    let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+}
+
+/// 恰好 4096 字节时，KeysStore 应让 A6 报 SizeMismatch（found=4096）。
+#[test]
+fn load_at_exactly_the_a1_limit_reports_size_mismatch() {
+    let dir = TempDir::create("a1-exact");
+    let path = dir.join("vault.keys");
+    let mut bytes = vec![0u8; keys_file::MAX_FILE_SIZE];
+    bytes[0..8].copy_from_slice(keys_file::MAGIC);
+    bytes[8..10].copy_from_slice(&keys_file::FORMAT_VERSION.to_le_bytes());
+    bytes[10] = keys_file::HEADER_LEN as u8;
+    bytes[11] = 1; // slot_count
+    fs::write(&path, &bytes).expect("写 4096 字节文件");
+
+    let result = KeysStore::open(&path).load(&DB_KEY);
+
+    assert!(
+        matches!(
+            result,
+            Err(KeysStoreError::Format(keys_file::KeysFileError::SizeMismatch { found, .. })) if found == keys_file::MAX_FILE_SIZE
+        ),
+        "4096 字节应报 SizeMismatch(found=4096)，实际 {result:?}"
+    );
+}
+
+/// KeysStoreError 的 source 链必须保留。
+#[test]
+fn keys_store_error_source_is_preserved() {
+    let io = KeysStoreError::Io(std::io::Error::other("io"));
+    assert!(std::error::Error::source(&io).is_some());
+    let fmt = KeysStoreError::Format(keys_file::KeysFileError::MagicMismatch);
+    assert!(std::error::Error::source(&fmt).is_some());
+}

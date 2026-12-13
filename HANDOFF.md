@@ -515,7 +515,7 @@ debug 构建下同项 2358 ms，相差约 18 倍。
 
 ### 已落地：SQLCipher 迁移（分支 `feat/sqlcipher-envelope`）
 
-当前 HEAD（`9797f3b`）已实现并交付：
+当前 `feat/sqlcipher-envelope` 分支已实现并交付：
 
 - `docs/rust-vault-sqlcipher-envelope-design.md` —— 架构方案 v1.1。
   随机 DB_KEY + Argon2id 派生 KEK + AEAD 密钥槽 + 独立 `vault.keys`

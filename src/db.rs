@@ -318,9 +318,10 @@ fn read_identity(conn: &Connection) -> Result<VaultIdentity, DbError> {
     .map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => DbError::IdentityMalformed,
         rusqlite::Error::FromSqlConversionFailure(..) => DbError::IdentityMalformed,
-        // 坏 UUID 长度与负版本号目前都折叠成 InvalidColumnIndex；
-        // 它们同样属于「身份表内容不合法」，不能落到通用 Sqlite 错误。
+        // 坏 UUID 长度、TEXT/NULL UUID 与负版本号都属于「身份表内容不合法」，
+        // 不能落到通用 Sqlite 错误（那会泄露 rusqlite 内部信息）。
         rusqlite::Error::InvalidColumnIndex(_) => DbError::IdentityMalformed,
+        rusqlite::Error::InvalidColumnType(..) => DbError::IdentityMalformed,
         other => DbError::Sqlite(other),
     })
 }

@@ -158,7 +158,9 @@ impl KeysStore {
     /// 公开的 `load` 会在这之后验证认证码；`Vault::unlock` 需要原始字节
     /// 稍后验证 HMAC，所以共用这一个入口，避免出现「忘了先查大小」的第二条路径。
     pub(crate) fn load_raw(&self) -> Result<Vec<u8>, KeysStoreError> {
-        cleanup_stale_temp_files(&self.path)?;
+        // 清理是尽力而为：目录不可列举（例如只有执行权限）时，
+        // 只要 vault.keys 本身可读，就不该阻断解锁。
+        let _ = cleanup_stale_temp_files(&self.path);
         read_bytes_checked(&self.path)
     }
 
@@ -348,7 +350,8 @@ fn read_bytes_checked(path: &Path) -> Result<Vec<u8>, KeysStoreError> {
     }
 
     let file = File::open(path)?;
-    let mut bytes = Vec::new();
+    let capacity = usize::try_from(declared.min(keys_file::MAX_FILE_SIZE as u64)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     let mut limited = file.take(keys_file::MAX_FILE_SIZE as u64 + 1);
     limited.read_to_end(&mut bytes)?;
 

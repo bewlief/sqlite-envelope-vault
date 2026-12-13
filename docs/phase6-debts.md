@@ -134,14 +134,15 @@ design 草案 §12 阶段 5 要求「一致性备份与恢复」和「旧格式�
 `tests/keys_store_atomic.rs` 覆盖了进程内 rename 失败、只读目录与符号链接目标；
 2026-12-13 评审还用 SIGKILL 手工验证了轮换中途崩溃会留下完整的
 `.vault.keys.tmp-*` 副本，并已加入「打开/写入前清理陈旧临时文件」的修复与测试。
-仍未做：真断电/`F_FULLFSYNC` 持久性、Windows `ReplaceFile`/`FlushFileBuffers`、
-Linux 目录 fsync 的崩溃恢复；这些需要按平台分别执行并记录结果。
+仍未做：真断电/`F_FULLFSYNC` 持久性、Windows `ReplaceFile`/`FlushFileBuffers`，
+以及 Linux 等 Unix 平台上目录 fsync 的崩溃恢复；这些需要按平台分别执行并记录结果。
 
 ### 非 Unix 平台
 
 `flock`、文件同步与目录同步在非 Unix 上现在**显式返回
-`Unsupported` 错误**，不再静默降级。Windows/Linux 的等效原语实现与验证
-仍需独立 ticket。
+`Unsupported` 错误**，不再静默降级。Windows（及尚未验证的其它非 Unix 目标）
+的等效原语实现与验证仍需独立 ticket；Linux 属于 Unix，代码路径已启用，
+但断电/目录 fsync 语义仍未测。
 
 ### 恢复码强度（库层）
 
