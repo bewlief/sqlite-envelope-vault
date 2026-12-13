@@ -125,6 +125,19 @@ pub enum VaultError {
     AuthenticationFailed,
     /// 密钥文件不存在。
     NotFound,
+    /// 密钥文件里找不到要轮换的那个凭据槽。
+    ///
+    /// [`Vault::create`] 总会写出密码槽与恢复槽，所以走到这里意味着文件
+    /// 被篡改或损坏。带上槽号是为了可定位 —— 这不是认证失败，
+    /// 不落入 §7 B3「不得泄露哪些槽存在」的约束范围。
+    SlotMissing(u8),
+    /// `generation` 已耗尽，无法再轮换。
+    ///
+    /// 防御性分支：`generation` 从 0 起、每次轮换加一，要到 `u32::MAX`
+    /// 需要约 43 亿次轮换。但**必须**用 `checked_add`：release 模式下
+    /// `+=` 溢出会静默回绕，而 generation 的语义是单调递增，
+    /// 回绕到 0 会让「代数」这个诊断字段失去意义。
+    GenerationExhausted,
 }
 
 impl std::fmt::Display for VaultError {
@@ -138,6 +151,8 @@ impl std::fmt::Display for VaultError {
             // 那些都会让读取者获知文件里有哪些槽（§7 B3）。
             Self::AuthenticationFailed => write!(f, "凭据无效或密钥文件无法验证"),
             Self::NotFound => write!(f, "Vault 密钥文件不存在"),
+            Self::SlotMissing(slot_id) => write!(f, "密钥文件缺少凭据槽 {slot_id}"),
+            Self::GenerationExhausted => write!(f, "密钥文件的 generation 已耗尽，无法再轮换"),
         }
     }
 }
@@ -148,7 +163,11 @@ impl std::error::Error for VaultError {
             Self::Keys(e) => Some(e),
             Self::Db(e) => Some(e),
             Self::Format(e) => Some(e),
-            Self::AlreadyExists | Self::AuthenticationFailed | Self::NotFound => None,
+            Self::AlreadyExists
+            | Self::AuthenticationFailed
+            | Self::NotFound
+            | Self::SlotMissing(_)
+            | Self::GenerationExhausted => None,
         }
     }
 }
@@ -354,6 +373,86 @@ impl UnlockedVault {
     #[must_use]
     pub fn vault_uuid(&self) -> [u8; 16] {
         self.vault_uuid
+    }
+
+    /// 换主密码（§9.2：`Unlocked → Unlocked`，DB_KEY **不变**）。
+    ///
+    /// 按 §7.1 的五步执行：解包现有 DB_KEY（句柄里已有）→ 用新凭据派生新 KEK
+    /// → 重新包装 DB_KEY → 原子更新 vault.keys → 清零中间缓冲。
+    /// **不重加密数据库业务页**，所以 vault.db 的字节保持不变。
+    ///
+    /// 只动密码槽：恢复槽原样保留，旧恢复码继续可用。
+    ///
+    /// # 错误
+    ///
+    /// - [`VaultError::SlotMissing`]：文件里没有密码槽（被篡改或损坏）；
+    /// - [`VaultError::GenerationExhausted`]：generation 已耗尽；
+    /// - 其余见 [`VaultError`]。
+    pub fn change_password(&self, new_password: &str) -> Result<(), VaultError> {
+        self.rotate_credential(SLOT_ID_PASSWORD, new_password)
+    }
+
+    /// 重置恢复码（§9.2：`Unlocked → Unlocked`，DB_KEY **不变**）。
+    ///
+    /// 与 [`UnlockedVault::change_password`] 同一条路径，只是换的是恢复槽。
+    /// 主密码槽原样保留，旧主密码继续可用。
+    ///
+    /// # 错误
+    ///
+    /// 同 [`UnlockedVault::change_password`]，只是缺的槽是恢复槽。
+    pub fn reset_recovery(&self, new_recovery: &str) -> Result<(), VaultError> {
+        self.rotate_credential(SLOT_ID_RECOVERY, new_recovery)
+    }
+
+    /// §7.1 的凭据轮换：只重包装 `slot_id` 那一个槽。
+    fn rotate_credential(&self, slot_id: u8, new_credential: &str) -> Result<(), VaultError> {
+        let store = KeysStore::open(self.vault.keys_path());
+
+        // 从磁盘读回**当前**内容并验证认证码，而不是用内存里的副本：
+        // 轮换要基于落盘的那一份，否则一次中断之后内存与磁盘会分叉，
+        // 而分叉是静默的。load 会用 db_key 验头部认证码。
+        let mut file = store.load(&self.db_key)?;
+
+        let index = file
+            .slots
+            .iter()
+            .position(|slot| slot.slot_id == slot_id)
+            .ok_or(VaultError::SlotMissing(slot_id))?;
+
+        // §7.1 步骤 2：用新凭据派生新 KEK。
+        //
+        // salt 必须换新的：salt 的意义就是让同一个凭据在不同槽、不同次派生里
+        // 走出不同的 KEK。沿用旧 salt 会让新派生与历史派生产生关联。
+        let new_salt = random_array::<SALT_LEN>();
+        let new_kek = keys_file::derive_kek(&file.kdf, new_credential, &new_salt)?;
+
+        // §7.1 步骤 3：重新包装 DB_KEY。
+        //
+        // **只换这一个槽。** 另一个槽连 salt 带 nonce 原样保留 ——
+        // 若图省事重写整个 slots 向量，旧凭据会突然失效而且不报错。
+        let mut new_slot = KeySlot {
+            slot_id,
+            version: SLOT_VERSION_1,
+            salt: new_salt,
+            // nonce 与 wrapped 由 seal 整段覆盖，零值只是占位。
+            nonce: [0u8; NONCE_LEN],
+            wrapped: [0u8; WRAPPED_LEN],
+        };
+        new_slot.seal(&new_kek, &self.db_key, &file.vault_uuid, &file.kdf)?;
+        file.slots[index] = new_slot;
+
+        // §5 步骤 1：generation 加一。用 checked_add 而不是 +=，
+        // 理由见 [`VaultError::GenerationExhausted`]。
+        file.generation = file
+            .generation
+            .checked_add(1)
+            .ok_or(VaultError::GenerationExhausted)?;
+
+        // §7.1 步骤 4：原子更新。store 会重算签名、回读验证、再 rename。
+        // §7.1 步骤 5（清零）由 new_kek 离开作用域自动完成 ——
+        // 它是 Zeroizing，而 new_salt 不是秘密（它就明文躺在文件里）。
+        store.store(&file, &self.db_key)?;
+        Ok(())
     }
 
     /// 关闭并回到 `Closed`（§9.2）。
