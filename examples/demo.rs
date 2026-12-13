@@ -1,5 +1,5 @@
-//! 端到端示例：创建金库 → 写入 → 关闭 → 用密码读回 → 改密 → 用新密码读回
-//! → 用救灾码读回 → 硬件槽位绑定与免密打开 → 校验磁盘上不存在明文。
+//! 端到端示例：创建金库 → 写入 → 锁定 → 用密码解锁读回 → 改密 → 旧密码失效
+//! → 新密码读回 → 救灾码读回 → 重置救灾码 → 新救灾码读回 → 校验磁盘无明文。
 //!
 //! 运行：`cargo run --example demo`
 //!
@@ -20,28 +20,43 @@
 //! 测试的价值一点没丢 —— `scripts/check.sh --full` 就是靠它。
 //!
 //! 下面的明文口令常量是**演示所需**，不是可照抄的做法。
+//!
+//! # 与旧版示例的三处差异
+//!
+//! 1. **两个文件而不是一个**。新架构把密钥元数据放进独立的 `vault.keys`，
+//!    所以 [`Vault`] 需要一对路径。见 [`keys_path_for`]。
+//! 2. **没有硬件槽段落**。旧格式的头里有 `provider + key_id + nonce + wrapped`，
+//!    新格式的槽布局是 `slot_id | version | reserved u16 | salt | nonce | wrapped`
+//!    —— 既没有 provider 也没有 key_id 字段，而 `reserved u16` 在格式规范里
+//!    写明是「= 0，仅为把后续字段推到 4 的倍数」。硬件解锁在格式层面
+//!    无处安放，所以这段演示随格式一起消失，而不是悄悄跳过。
+//! 3. **没有 `forget` 调用**。旧 API 需要一个 `Vault::forget` 把 DEK 从
+//!    进程级的 `KeyStore` 全局表里摘掉；新架构没有那张表 —— DB_KEY 住在
+//!    `UnlockedVault` 里，`lock(self)` 消耗句柄时由 `Zeroizing` 清零。
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-use sqlite_envelope_vault::envelope::{DEK_SIZE, HEADER_SIZE, PHYSICAL_PAGE_SIZE};
-use sqlite_envelope_vault::{MockHardwareProvider, RecoveryKey, Vault, VaultError, VFS_NAME};
+use sqlite_envelope_vault::recovery::RecoveryKey;
+use sqlite_envelope_vault::vault::{Vault, VaultError};
 
 /// 演示用的主密码。真实代码应从用户输入或钥匙串取得。
 const PASSWORD: &str = "correct-horse-battery-staple";
 /// 改密后的新主密码。
 const NEW_PASSWORD: &str = "truly-correct-horse-battery-staple";
+/// 重置后的救灾码（24 词 BIP-39）。
+const NEW_RECOVERY: &str = "zoo quiz answer umbrella aware axis borrow cactus cabin cable \
+                            cabinet cabbage avoid autumn anchor accuse adventure athlete atom";
 /// 写入并回读的哨兵值；它绝不能以明文出现在磁盘上。
 const SENTINEL: &str = "TOP-SECRET-ENVELOPE-PAYLOAD-42";
-/// 硬件槽位使用的固定 key_id。
-const HARDWARE_KEY_ID: [u8; DEK_SIZE] = [0x77u8; DEK_SIZE];
 
-/// 演示流程的错误：库内错误，或演示自身的断言失败。
+/// 演示流程的错误：库内错误、SQL 错误，或演示自身的断言失败。
 #[derive(Debug)]
 enum DemoError {
     Vault(VaultError),
+    Sql(rusqlite::Error),
     Assertion(String),
 }
 
@@ -49,6 +64,8 @@ impl fmt::Display for DemoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Vault(err) => write!(f, "{err}"),
+            // 只报 rusqlite 自己的文案，不拼 SQL 语句 —— 语句里可能嵌着字面量。
+            Self::Sql(err) => write!(f, "SQL 执行失败: {err}"),
             Self::Assertion(msg) => f.write_str(msg),
         }
     }
@@ -64,7 +81,7 @@ impl From<VaultError> for DemoError {
 
 impl From<rusqlite::Error> for DemoError {
     fn from(err: rusqlite::Error) -> Self {
-        Self::Vault(VaultError::Sqlite(err))
+        Self::Sql(err)
     }
 }
 
@@ -106,28 +123,49 @@ fn run() -> Result<(), DemoError> {
 }
 
 fn demo(db_path: &Path, recovery_key: &str) -> Result<(), DemoError> {
+    let vault = Vault::new(db_path, keys_path_for(db_path));
+
     // 1. 创建并写入
     println!("[1/8] 创建金库 {}", db_path.display());
-    let conn = Vault::create(db_path, PASSWORD, recovery_key)?;
-    conn.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY, secret TEXT NOT NULL);")?;
-    conn.execute("INSERT INTO users (id, secret) VALUES (1, ?1)", [SENTINEL])?;
-    drop(conn);
-    Vault::forget(db_path)?;
-    println!("      已写入 1 行并关闭连接。");
+    {
+        let unlocked = vault.create(PASSWORD, recovery_key)?;
+        let conn = unlocked.connection();
+        conn.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY, secret TEXT NOT NULL);")?;
+        conn.execute("INSERT INTO users (id, secret) VALUES (1, ?1)", [SENTINEL])?;
+        println!(
+            "      已写入 1 行，vault_uuid = {}。",
+            hex(&unlocked.vault_uuid())
+        );
+        unlocked.lock();
+    }
+    println!(
+        "      磁盘上两个文件: {} ({} 字节) + {} ({} 字节)。",
+        db_path.display(),
+        file_len(db_path)?,
+        vault.keys_path().display(),
+        file_len(vault.keys_path())?
+    );
 
     // 2. 用主密码读回
-    println!("[2/8] 用主密码重新打开");
-    let secret = read_back(db_path, PASSWORD)?;
-    expect_sentinel(&secret)?;
+    println!("[2/8] 用主密码解锁");
+    {
+        let unlocked = vault.unlock(PASSWORD)?;
+        expect_sentinel(&read_secret(unlocked.connection())?)?;
+        unlocked.lock();
+    }
 
     // 3. 改密
-    println!("[3/8] 改密（仅重包装 Slot 0，数据区不重新加密）");
-    Vault::change_password(db_path, PASSWORD, NEW_PASSWORD)?;
+    println!("[3/8] 改密（仅重包装密码槽，数据区不重新加密）");
+    {
+        let unlocked = vault.unlock(PASSWORD)?;
+        unlocked.change_password(NEW_PASSWORD)?;
+        unlocked.lock();
+    }
     println!("      完成。");
 
     // 4. 旧密码必须失效
     println!("[4/8] 验证旧密码已失效");
-    match Vault::open(db_path, PASSWORD) {
+    match vault.unlock(PASSWORD) {
         Err(VaultError::AuthenticationFailed) => println!("      旧密码被拒绝（符合预期）。"),
         Err(other) => {
             return Err(DemoError::Assertion(format!(
@@ -136,62 +174,67 @@ fn demo(db_path: &Path, recovery_key: &str) -> Result<(), DemoError> {
         }
         Ok(_) => {
             return Err(DemoError::Assertion(
-                "旧密码本应失效，却成功打开了数据库".to_string(),
+                "旧密码本应失效，却成功解锁了金库".to_string(),
             ))
         }
     }
 
-    // 5. 新密码打开
-    println!("[5/8] 用新密码打开");
-    let secret = read_back(db_path, NEW_PASSWORD)?;
-    expect_sentinel(&secret)?;
+    // 5. 新密码解锁
+    println!("[5/8] 用新密码解锁");
+    {
+        let unlocked = vault.unlock(NEW_PASSWORD)?;
+        expect_sentinel(&read_secret(unlocked.connection())?)?;
+        unlocked.lock();
+    }
 
-    // 6. 救灾码打开
-    println!("[6/8] 用救灾码打开（主密码遗忘场景）");
-    let secret = {
-        let conn = Vault::open_with_recovery(db_path, recovery_key)?;
-        let secret: String = query_secret(&conn)?;
-        drop(conn);
-        Vault::forget(db_path)?;
-        secret
-    };
-    expect_sentinel(&secret)?;
+    // 6. 救灾码解锁，并重置救灾码
+    println!("[6/8] 用救灾码解锁（主密码遗忘场景），随后重置救灾码");
+    {
+        let unlocked = vault.unlock(recovery_key)?;
+        expect_sentinel(&read_secret(unlocked.connection())?)?;
+        unlocked.reset_recovery(NEW_RECOVERY)?;
+        unlocked.lock();
+    }
+    println!("      救灾码已重置。");
 
-    // 7. 硬件槽位
-    println!("[7/8] 绑定硬件安全槽并免密打开");
-    let provider = MockHardwareProvider::mock_keychain();
-    Vault::bind_hardware_provider(db_path, NEW_PASSWORD, &provider, &HARDWARE_KEY_ID)?;
-    let secret = {
-        let conn = Vault::open_with_hardware_provider(db_path, &provider)?;
-        let secret: String = query_secret(&conn)?;
-        drop(conn);
-        Vault::forget(db_path)?;
-        secret
-    };
-    expect_sentinel(&secret)?;
-    Vault::unbind_hardware_provider(db_path, NEW_PASSWORD, &provider)?;
-    println!("      免密读回成功，随后已解绑硬件槽。");
+    // 7. 旧救灾码必须失效，新救灾码必须可用
+    println!("[7/8] 验证旧救灾码失效、新救灾码可用");
+    if let Err(VaultError::AuthenticationFailed) = vault.unlock(recovery_key) {
+        println!("      旧救灾码被拒绝（符合预期）。");
+    } else {
+        return Err(DemoError::Assertion(
+            "旧救灾码本应失效，却成功解锁了金库".to_string(),
+        ));
+    }
+    {
+        let unlocked = vault.unlock(NEW_RECOVERY)?;
+        expect_sentinel(&read_secret(unlocked.connection())?)?;
+        unlocked.lock();
+    }
 
     // 8. 磁盘上不得出现明文
     println!("[8/8] 校验磁盘上没有明文泄露");
-    verify_no_plaintext(db_path)?;
+    verify_no_plaintext(vault.db_path(), vault.keys_path())?;
 
     Ok(())
 }
 
-/// 用给定密码打开、读回哨兵行、关闭并清理 DEK。
-fn read_back(db_path: &Path, password: &str) -> Result<String, DemoError> {
-    let conn = Vault::open(db_path, password)?;
-    let secret = query_secret(&conn)?;
-    drop(conn);
-    Vault::forget(db_path)?;
-    Ok(secret)
+/// 由数据库路径推出配套的密钥文件路径。
+///
+/// 这是设计文档 §2 的约定：`vault.db` 与 `vault.keys` 同目录同名，只是扩展名不同。
+/// 写在示例里而不是库里，是因为 [`Vault::new`] 刻意要求两个路径都显式给出 ——
+/// 让「哪两个文件是一个金库」在调用点一眼可见，而不是藏在一条隐含规则后面。
+/// `sev` 的 CLI 只收 `-db=`，届时需要同一个规则，那时再提进库。
+fn keys_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("keys")
 }
 
-fn query_secret(conn: &Connection) -> Result<String, rusqlite::Error> {
-    conn.query_row("SELECT secret FROM users WHERE id = 1", [], |row| {
-        row.get(0)
-    })
+fn read_secret(conn: &Connection) -> Result<String, DemoError> {
+    Ok(
+        conn.query_row("SELECT secret FROM users WHERE id = 1", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 fn expect_sentinel(secret: &str) -> Result<(), DemoError> {
@@ -204,30 +247,35 @@ fn expect_sentinel(secret: &str) -> Result<(), DemoError> {
     Ok(())
 }
 
-/// 扫描整个物理文件，确认哨兵明文没有以任何形式落盘。
-fn verify_no_plaintext(db_path: &Path) -> Result<(), DemoError> {
-    let bytes = std::fs::read(db_path)?;
-    if bytes
-        .windows(SENTINEL.len())
-        .any(|window| window == SENTINEL.as_bytes())
-    {
-        return Err(DemoError::Assertion(
-            "磁盘上检测到明文哨兵值，加密层失效".to_string(),
-        ));
-    }
+fn file_len(path: &Path) -> Result<u64, DemoError> {
+    Ok(std::fs::metadata(path)?.len())
+}
 
-    let pages = bytes.len().saturating_sub(HEADER_SIZE as usize) / PHYSICAL_PAGE_SIZE as usize;
-    println!(
-        "      物理文件 {} 字节 = {} 字节头部 + {} 个 {} 字节加密页。",
-        bytes.len(),
-        HEADER_SIZE,
-        pages,
-        PHYSICAL_PAGE_SIZE
-    );
-    println!(
-        "      头部魔数 {:?}，VFS 名称 {}，未找到明文哨兵值。",
-        &bytes[..8],
-        VFS_NAME
-    );
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 扫描两个文件，确认哨兵明文没有以任何形式落盘。
+///
+/// 只查哨兵值本身，不查密钥字节：密钥不会以明文出现在这里，但即便出现，
+/// 把它取出来比对本身就是泄露。**只报「找到/没找到」**。
+fn verify_no_plaintext(db_path: &Path, keys_path: &Path) -> Result<(), DemoError> {
+    for path in [db_path, keys_path] {
+        let bytes = std::fs::read(path)?;
+        if bytes
+            .windows(SENTINEL.len())
+            .any(|window| window == SENTINEL.as_bytes())
+        {
+            return Err(DemoError::Assertion(format!(
+                "{} 上检测到明文哨兵值，加密层失效",
+                path.display()
+            )));
+        }
+        println!(
+            "      {} —— {} 字节，未找到明文哨兵值。",
+            path.display(),
+            bytes.len()
+        );
+    }
     Ok(())
 }
