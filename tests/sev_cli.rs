@@ -180,3 +180,28 @@ fn create_rejects_weak_password() {
         "拒绝后不得留下文件 —— 否则用户会看到一个打不开的库"
     );
 }
+
+/// 弱口令是**用法错误**（输入值不合法），不是文件问题。
+#[test]
+fn weak_password_uses_the_usage_exit_code() {
+    let path = temp_path("weak-exit");
+    let (code, _stdout, stderr) = run_sev(
+        &[
+            "--action=create",
+            &format!("--file={}", path.display()),
+            "--password=short",
+        ],
+        None,
+    );
+
+    assert_eq!(
+        code, 1,
+        "弱口令应报用法错误（EXIT_USAGE=1），实际 {code}。stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("文件错误"),
+        "弱口令不是文件问题，不应显示「文件错误」。stderr: {stderr}"
+    );
+
+    let _ = fs::remove_file(&path);
+}

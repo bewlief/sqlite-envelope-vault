@@ -329,3 +329,33 @@ fn both_slots_can_be_rotated_and_both_new_credentials_work() {
         );
     }
 }
+
+/// 轮换到弱口令必须被拒绝，且旧口令保持有效。
+///
+/// 密码强度策略票只写了「create 强制、open 不强制」，漏掉了
+/// `change_password` 这条第三路径 —— 否则用户可以先建强口令库，
+/// 再一键改成 1 字符口令，把策略绕过。
+#[test]
+fn change_password_rejects_a_weak_password() {
+    let dir = TempDir::create("weak-change");
+    let unlocked = create_with_data(&dir);
+
+    let err = unlocked
+        .change_password("x")
+        .expect_err("change_password 必须拒绝 1 字符口令");
+
+    assert!(
+        matches!(
+            err,
+            sqlite_envelope_vault::vault::VaultError::WeakPassword { provided: 1, .. }
+        ),
+        "应返回 WeakPassword(provided=1)，实际 {err:?}"
+    );
+
+    let closed = unlocked.lock();
+    closed.unlock(PASSWORD).expect("旧口令应仍可用").lock();
+    assert!(
+        closed.unlock("x").is_err(),
+        "被拒绝的弱口令不得成为可用凭据"
+    );
+}

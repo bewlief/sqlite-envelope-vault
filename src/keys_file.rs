@@ -4,17 +4,16 @@
 //! 本模块只实现该规范的**结构层**：字节布局、解析、序列化，以及规范 §7
 //! 阶段 A 的全部拒绝路径（A1–A14）。
 //!
-//! # 本模块不做什么
+//! # 本模块做什么
 //!
-//! 不含任何密码学：
+//! - 字节布局、解析、序列化与 A1–A14 结构检查；
+//! - Argon2id KEK 派生（阶段 3b）；
+//! - AEAD 槽包装/解包（阶段 3c）；
+//! - 头部 HMAC 的派生与验证（阶段 3d）。
 //!
-//! - Argon2id 派生（阶段 3b）
-//! - AEAD 包装/解包（阶段 3c）
-//! - 头部 HMAC 的**验证**（阶段 3d）
-//!
-//! `header_mac` 在这里只作为 32 字节被搬运。这是规范 §6.1 的直接后果：
-//! MAC 密钥由 DB_KEY 经 HKDF 派生，所以**解包 DB_KEY 之前算不出期望值**，
-//! 在 `parse` 里校验它既不可能也无意义。
+//! `parse` 本身仍不验证 `header_mac`。这是规范 §6.1 的直接后果：
+//! MAC 密钥由 DB_KEY 经 HKDF 派生，所以**解包 DB_KEY 之前算不出期望值**；
+//! 验证入口是 `verify_header_mac`，调用方必须在解包之后调用。
 //!
 //! # 为什么解析器不依赖「这里长度够」的推理
 //!
@@ -162,6 +161,7 @@ const OFF_MAC_ALGORITHM: usize = 51;
 /// 槽记录内部偏移（规范 §4，相对槽首）。
 const SLOT_OFF_ID: usize = 0;
 const SLOT_OFF_VERSION: usize = 1;
+const SLOT_OFF_RESERVED: usize = 2;
 const SLOT_OFF_SALT: usize = 4;
 const SLOT_OFF_NONCE: usize = 20;
 const SLOT_OFF_WRAPPED: usize = 44;
@@ -269,6 +269,14 @@ pub enum KeysFileError {
         found: u32,
         minimum: u32,
     },
+    /// 创建期：Argon2id 参数**高于**创建期上限（例如 `lanes > MAX_LANES`）。
+    ///
+    /// 与 [`Self::KdfParamTooWeak`] 方向相反：那个挡「太低」，这个挡「太高」。
+    KdfParamTooHigh {
+        parameter: &'static str,
+        found: u32,
+        limit: u32,
+    },
     /// Argon2id 库本身拒绝参数或计算失败。
     ///
     /// 属于防御性分支：`validate_for_creation` 已经挡掉了本实现认识的所有
@@ -283,6 +291,8 @@ pub enum KeysFileError {
     UnknownSlotVersion { found: u8, expected: u8 },
     /// A14：`slot_id` 重复。
     DuplicateSlotId { slot_id: u8 },
+    /// 规范 §4：槽的 `reserved` 字段必须为 0。
+    ReservedNotZero { slot_index: usize, found: u16 },
     /// A14：`slot_id` 不是已知的 `1` / `2` / `3`。
     UnknownSlotId { found: u8 },
     /// 规范 §7 阶段 B：槽解包失败 —— KEK 错、密文被篡改、AAD 不匹配，
@@ -358,6 +368,14 @@ impl std::fmt::Display for KeysFileError {
                 f,
                 "Argon2id 参数 {parameter}={found} 低于安全下限 {minimum}；拒绝以此参数创建金库"
             ),
+            Self::KdfParamTooHigh {
+                parameter,
+                found,
+                limit,
+            } => write!(
+                f,
+                "Argon2id 参数 {parameter}={found} 高于创建期上限 {limit}；拒绝以此参数创建金库"
+            ),
             Self::KdfError { reason } => write!(f, "Argon2id 派生失败：{reason}"),
             Self::UnknownAlgorithm { field, found } => {
                 write!(f, "未知的算法标识：{field}={found}")
@@ -366,6 +384,11 @@ impl std::fmt::Display for KeysFileError {
                 write!(f, "未知的密钥槽版本 {found}（本实现为 {expected}）")
             }
             Self::DuplicateSlotId { slot_id } => write!(f, "密钥槽 id {slot_id} 重复"),
+            Self::ReservedNotZero { slot_index, found } => write!(
+                f,
+                "第 {} 条密钥槽的 reserved 字段为 {found}，规范要求为 0",
+                slot_index + 1
+            ),
             // 恒定字符串，不含任何槽标识或可区分失败原因的信息 ——
             // 见该变体的文档注释。
             Self::AuthenticationFailed => write!(f, "凭据或密钥文件认证失败"),
@@ -529,11 +552,18 @@ impl KdfParams {
         }
         // 并行度在创建期是「上限」而非「下限」：道数越多越快但吃更多内存，
         // 超过 4 道没有安全收益。0 道非法，所以这里同时挡上下两端。
-        if self.lanes < 1 || self.lanes > MAX_LANES {
+        if self.lanes < 1 {
             return Err(KeysFileError::KdfParamTooWeak {
                 parameter: "lanes",
                 found: self.lanes,
-                minimum: MAX_LANES,
+                minimum: 1,
+            });
+        }
+        if self.lanes > MAX_LANES {
+            return Err(KeysFileError::KdfParamTooHigh {
+                parameter: "lanes",
+                found: self.lanes,
+                limit: MAX_LANES,
             });
         }
         if self.out_len != REQUIRED_OUT_LEN {
@@ -674,7 +704,7 @@ impl KeySlot {
         use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 
         // 只生成 nonce。salt 保持调用方选定的值 —— 理由见上面的文档。
-        rand::thread_rng().fill_bytes(&mut self.nonce);
+        rand::rngs::OsRng.fill_bytes(&mut self.nonce);
 
         let cipher = XChaCha20Poly1305::new(kek.into());
         let nonce = XNonce::from_slice(&self.nonce);
@@ -938,6 +968,13 @@ impl KeysFile {
                 return Err(KeysFileError::UnknownSlotVersion {
                     found: version,
                     expected: SLOT_VERSION_1,
+                });
+            }
+            let reserved = read_u16(bytes, base + SLOT_OFF_RESERVED)?;
+            if reserved != 0 {
+                return Err(KeysFileError::ReservedNotZero {
+                    slot_index: usize::from(i),
+                    found: reserved,
                 });
             }
         }

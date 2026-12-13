@@ -2,6 +2,10 @@
 name = "sqlite-envelope-vault"
 version = "0.1.0"
 edition = "2021"
+# 未发布到 crates.io；许可证由项目所有者后续决定。
+publish = false
+# MSRV / 包级 license 尚未声明：需在目标工具链实测与许可证政策评审后补齐。
+# 依赖许可证策略见 deny.toml；欠账记录见 docs/phase6-debts.md。
 
 [lib]
 name = "sqlite_envelope_vault"

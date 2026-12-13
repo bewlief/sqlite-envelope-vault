@@ -483,3 +483,68 @@ fn slot_and_kdf_types_are_constructible() {
     assert_eq!(back.slots.len(), 1);
     assert_eq!(back.slots[0].salt, SALT_A);
 }
+
+/// lanes 高于创建期上限是「超上限」，不能报「低于下限」。
+#[test]
+fn lanes_above_creation_max_is_an_upper_bound_error() {
+    let kdf = KdfParams {
+        algorithm: 1,
+        version: 1,
+        memory_kib: 65536,
+        iterations: 3,
+        lanes: 5,
+        out_len: 32,
+    };
+
+    let err = kdf.validate_for_creation().expect_err("lanes=5 必须被拒绝");
+    let message = err.to_string();
+
+    assert!(
+        message.contains("上限") || message.contains("高于"),
+        "应报超上限，实际: {message}"
+    );
+    assert!(
+        !message.contains("低于安全下限"),
+        "lanes 超上限不能报「低于安全下限」：{message}"
+    );
+}
+
+/// 规范 §4：`reserved` 必须为 0；非零必须拒绝。
+#[test]
+fn parse_rejects_a_nonzero_reserved_field() {
+    let mut bytes = valid_file(2);
+    // 第一条槽的 reserved 在 52 + 2 处，u16 LE。
+    bytes[52 + 2..52 + 4].copy_from_slice(&1u16.to_le_bytes());
+
+    let result = KeysFile::parse(&bytes);
+
+    assert!(result.is_err(), "reserved 非零必须拒绝，实际解析成功");
+}
+
+/// 恰好 4096 字节不是 A1 的拒绝区间；应由 A6 报长度不匹配。
+#[test]
+fn parse_at_exactly_the_a1_limit_reports_a6_size_mismatch() {
+    let mut bytes = valid_file(2);
+    bytes.resize(keys_file::MAX_FILE_SIZE, 0);
+
+    let err = KeysFile::parse(&bytes).expect_err("4096 字节的文件应被 A6 拒绝");
+
+    assert!(
+        matches!(err, KeysFileError::SizeMismatch { found, .. } if found == keys_file::MAX_FILE_SIZE),
+        "4096 字节应报 SizeMismatch（A6），实际 {err:?}"
+    );
+}
+
+/// 恰好 52 字节时，长度守卫不应抢先拒绝；应由 A6 报期望 268。
+#[test]
+fn parse_at_exactly_header_len_reports_a6_size_mismatch() {
+    let mut bytes = valid_file(2);
+    bytes.truncate(keys_file::HEADER_LEN);
+
+    let err = KeysFile::parse(&bytes).expect_err("52 字节的截断文件应被拒绝");
+
+    assert!(
+        matches!(err, KeysFileError::SizeMismatch { expected, .. } if expected == keys_file::file_size_for_slots(2)),
+        "52 字节应由 A6 报 expected=268，实际 {err:?}"
+    );
+}

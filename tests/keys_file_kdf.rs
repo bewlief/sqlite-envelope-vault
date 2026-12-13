@@ -210,8 +210,8 @@ fn validate_for_creation_rejects_each_parameter_out_of_bounds() {
         .validate_for_creation()
         .expect_err("并行度超上限应被拒");
     assert!(
-        matches!(err, KeysFileError::KdfParamTooWeak { parameter, .. } if parameter == "lanes"),
-        "应指出 lanes，实际 {err:?}"
+        matches!(err, KeysFileError::KdfParamTooHigh { parameter, .. } if parameter == "lanes"),
+        "并行度超上限应报 KdfParamTooHigh，实际 {err:?}"
     );
 
     // 输出长度不等于 32

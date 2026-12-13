@@ -38,6 +38,9 @@
 
 use proptest::prelude::*;
 use sqlite_envelope_vault::keys_file::{self, KdfParams, KeySlot, KeysFile};
+use sqlite_envelope_vault::vault::Vault;
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 任意槽内容。不依赖 `Arbitrary` derive（proptest 的 `derive` 特性不是默认的），
 /// 手工拼策略。
@@ -213,5 +216,31 @@ proptest! {
             .map_err(|e| TestCaseError::fail(format!("parse 拒绝了刚写出的字节: {e}")))?;
 
         prop_assert_eq!(&back, &normalized, "serialize → parse 没有还原出同一个值");
+    }
+}
+
+// 性质 (ii) 在生命周期边界：任意字节的 `vault.keys` 都不得解锁成功。
+//
+// 格式层的往返闭合（上面的测试）证明不了「畸形文件不会被当成合法库打开」；
+// 这一条直接把任意字节喂给 `Vault::unlock`，任何 `Ok` 都是缺陷。
+proptest! {
+    #[test]
+    fn unlock_never_accepts_arbitrary_keys_bytes(bytes in any::<Vec<u8>>()) {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sev-prop-unlock-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("建临时目录");
+        let keys = dir.join("v.keys");
+        fs::write(&keys, &bytes).expect("写 keys");
+
+        let vault = Vault::new(dir.join("v.db"), &keys);
+        let result = vault.unlock("some-password");
+
+        prop_assert!(result.is_err(), "任意字节的 vault.keys 不得解锁成功");
+        drop(result);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

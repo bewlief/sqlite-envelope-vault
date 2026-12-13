@@ -151,3 +151,9 @@ parent: [sev-cli-redesign](../sev-cli-redesign.md)
 - 断言 `-output` 文件里**不含任何上述秘密**
 
 这三条交给 [sev-04](sev-04-cli-test-surface.md) 清点。
+
+## 2026-12-13 修订（实现后）
+
+披露矩阵中「DEK 完整值」与「DEK 指纹」两列**不再适用**：
+`-reveal-keys` 已删除，`--debug` 不输出任何密钥材料。
+`sev` 现在只报身份/结构字段与口令长度/来源；`-output` 文件按 0600 创建。

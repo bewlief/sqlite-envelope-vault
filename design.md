@@ -1,5 +1,9 @@
 # SQLite Envelope Vault (`sqlite_envelope_vault`)
 
+> **历史设计（v5，自定义 VFS）**：HEAD 已改用 SQLCipher + 独立 `vault.keys`。
+> 当前设计见 `docs/rust-vault-sqlcipher-envelope-design.md` 与
+> `docs/specs/vault-keys-format-v1.md`。本文档保留作旧架构记录。
+
 针对客户端单用户场景设计的纯 Rust 单文件信封加密 (Envelope Encryption) SQLite 存储加固库。
 
 > **本文档不是事实来源。** 优先级见 [VERIFICATION.md](VERIFICATION.md)：

@@ -424,3 +424,195 @@ impl ConnectionProbe for Connection {
         self.query_row("SELECT 1", [], |_| Ok(())).is_ok()
     }
 }
+
+// ---------------------------------------------------------------------------
+// 失败路径不得留下副作用
+// ---------------------------------------------------------------------------
+
+/// 数据库文件缺失时，失败的 unlock 不得新建一个空数据库。
+///
+/// `Connection::open` 默认带 CREATE 语义；`VaultDb::open` 复用它时，
+/// 一个「库被删了、密钥还在」的失败会留下一个 0 字节的假库，把
+/// 「文件缺失」伪装成「身份表缺失」。
+#[test]
+fn unlock_does_not_create_a_missing_database_file() {
+    let dir = TempDir::create("missing-db");
+    create(&dir).lock();
+    let db = dir.join("vault.db");
+    fs::remove_file(&db).expect("删除数据库");
+
+    let result = vault_in(&dir).unlock(PASSWORD);
+
+    assert!(result.is_err(), "数据库缺失时 unlock 必须失败");
+    assert!(
+        !db.exists(),
+        "失败的 unlock 不得新建数据库文件；错误: {:?}",
+        result.err()
+    );
+}
+
+/// 陈旧的 `.vault.keys.tmp-*` 副本必须在打开时清理。
+///
+/// 规范 §9.5 的「临时文件已 fsync、未 rename」落点要求按命名规则清理；
+/// §5.2 更进一步：任何残留的密钥文件副本都是可用的凭据文件。
+#[test]
+fn unlock_cleans_up_stale_key_temporary_files() {
+    let dir = TempDir::create("stale-tmp-unlock");
+    create(&dir).lock();
+    let stale = dir.join(".vault.keys.tmp-deadbeef");
+    fs::write(&stale, b"stale-key-file-copy").expect("写残留临时文件");
+
+    vault_in(&dir).unlock(PASSWORD).expect("解锁应成功").lock();
+
+    assert!(!stale.exists(), "unlock 必须清理陈旧的临时密钥文件副本");
+}
+
+/// 超大密钥文件必须在读取内容之前被拒绝。
+///
+/// 用一个 000 权限的稀疏文件：`metadata` 可读，`fs::read` 会 EACCES。
+/// 若实现先 `fs::read`，错误是 IO；正确实现先看 `metadata().len()`，
+/// 报「文件过大」，根本不打开内容。
+#[cfg(unix)]
+#[test]
+fn unlock_rejects_an_oversized_keys_file_before_reading_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::create("oversize-unlock");
+    let keys = dir.join("vault.keys");
+    let file = fs::File::create(&keys).expect("创建大文件");
+    file.set_len((sqlite_envelope_vault::keys_file::MAX_FILE_SIZE as u64) + 1)
+        .expect("扩展为稀疏文件");
+    drop(file);
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o000)).expect("去掉读权限");
+
+    let result = vault_in(&dir).unlock(PASSWORD);
+    let message = result
+        .as_ref()
+        .err()
+        .map(std::string::ToString::to_string)
+        .unwrap_or_default();
+
+    assert!(
+        message.contains("过大") || message.contains("上限"),
+        "超大密钥文件应在读取前报「文件过大」，实际: {message:?}"
+    );
+
+    let _ = fs::set_permissions(&keys, fs::Permissions::from_mode(0o600));
+}
+
+/// 坏的身份表内容必须映射为 IdentityMalformed，而不是 SQLite 通用错误。
+#[test]
+fn malformed_identity_uuid_maps_to_identity_malformed() {
+    let dir = TempDir::create("bad-identity");
+    let unlocked = create(&dir);
+    unlocked
+        .connection()
+        .execute_batch("UPDATE vault_identity SET vault_uuid = x'010203'")
+        .expect("篡改身份表");
+    unlocked.lock();
+
+    let err = vault_in(&dir).unlock(PASSWORD).expect_err("坏身份必须失败");
+
+    assert!(
+        matches!(
+            err,
+            VaultError::Db(sqlite_envelope_vault::db::DbError::IdentityMalformed)
+        ),
+        "坏 UUID 长度应映射为 IdentityMalformed，实际 {err:?}"
+    );
+}
+
+/// 只有数据库、没有密钥文件的孤儿状态必须拒绝 create，且不得覆盖。
+#[test]
+fn create_refuses_an_orphan_database_file() {
+    let dir = TempDir::create("orphan-db");
+    fs::write(dir.join("vault.db"), b"orphan").expect("写孤儿 db");
+
+    let err = vault_in(&dir)
+        .create(PASSWORD, RECOVERY)
+        .expect_err("孤儿 db 必须拒绝");
+
+    assert!(matches!(err, VaultError::AlreadyExists), "实际 {err:?}");
+    assert_eq!(
+        fs::read(dir.join("vault.db")).expect("读孤儿 db"),
+        b"orphan"
+    );
+}
+
+/// 只有密钥文件、没有数据库的孤儿状态必须拒绝 create。
+#[test]
+fn create_refuses_an_orphan_keys_file() {
+    let dir = TempDir::create("orphan-keys");
+    fs::write(dir.join("vault.keys"), b"orphan").expect("写孤儿 keys");
+
+    let err = vault_in(&dir)
+        .create(PASSWORD, RECOVERY)
+        .expect_err("孤儿 keys 必须拒绝");
+
+    assert!(matches!(err, VaultError::AlreadyExists), "实际 {err:?}");
+    assert_eq!(
+        fs::read(dir.join("vault.keys")).expect("读孤儿 keys"),
+        b"orphan"
+    );
+}
+
+/// 解锁返回的 UUID 必须等于密钥文件里的 UUID。
+#[test]
+fn vault_uuid_matches_the_keys_file() {
+    let dir = TempDir::create("uuid-match");
+    let unlocked = create(&dir);
+    let from_handle = unlocked.vault_uuid();
+    let from_file = unlocked.keys_file().expect("读 keys").vault_uuid;
+    assert_eq!(from_handle, from_file);
+}
+
+/// 密钥文件缺失必须是 NotFound，而不是被折叠成其它 IO 错误。
+#[test]
+fn missing_keys_file_reports_not_found() {
+    let dir = TempDir::create("missing-keys");
+    create(&dir).lock();
+    fs::remove_file(dir.join("vault.keys")).expect("删除 keys");
+
+    let err = vault_in(&dir)
+        .unlock(PASSWORD)
+        .expect_err("缺 keys 必须失败");
+
+    assert!(matches!(err, VaultError::NotFound), "实际 {err:?}");
+}
+
+/// UnlockedVault 的 Debug 不得输出 64 位十六进制密钥材料。
+#[test]
+fn unlocked_vault_debug_contains_no_64_hex_run() {
+    let dir = TempDir::create("debug-no-secrets");
+    let unlocked = create(&dir);
+    let debug = format!("{unlocked:?}");
+
+    assert!(
+        debug.contains("vault_uuid"),
+        "Debug 应包含身份信息: {debug}"
+    );
+    assert!(!debug.contains(PASSWORD), "Debug 不得包含口令");
+    assert!(
+        !debug
+            .split_whitespace()
+            .any(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit())),
+        "Debug 不得包含 64 位十六进制密钥材料: {debug}"
+    );
+}
+
+/// 新建的数据库文件必须只有属主可读写（0600）。
+#[cfg(unix)]
+#[test]
+fn created_database_file_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::create("db-perms");
+    create(&dir).lock();
+    let mode = fs::metadata(dir.join("vault.db"))
+        .expect("读 db")
+        .permissions()
+        .mode()
+        & 0o777;
+
+    assert_eq!(mode, 0o600, "数据库文件权限应为 0600，实际 {mode:o}");
+}

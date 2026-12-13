@@ -360,3 +360,69 @@ fn load_rejects_a_file_signed_with_a_different_db_key() {
         "用别的 DB_KEY 读必须认证失败，实际 {result:?}"
     );
 }
+
+/// 超过 A1 上限的文件必须在 `fs::read` 之前被拒绝。
+///
+/// 用 000 权限的稀疏文件：`metadata` 可读，`fs::read` 会 EACCES。
+/// 先读内容的实现报 Io；正确实现先看 metadata，报 TooLarge。
+#[cfg(unix)]
+#[test]
+fn load_rejects_an_oversized_file_before_reading_it() {
+    let dir = TempDir::create("oversize-load");
+    let path = dir.join("vault.keys");
+    let file = fs::File::create(&path).expect("创建大文件");
+    file.set_len((keys_file::MAX_FILE_SIZE as u64) + 1)
+        .expect("扩展为稀疏文件");
+    drop(file);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("去掉读权限");
+
+    let store = KeysStore::open(&path);
+    let result = store.load(&DB_KEY);
+
+    assert!(
+        matches!(
+            result,
+            Err(KeysStoreError::Format(
+                keys_file::KeysFileError::TooLarge { .. }
+            ))
+        ),
+        "超大文件应在读取前报 TooLarge，实际 {result:?}"
+    );
+
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+}
+
+/// `store` 必须清理同目录下陈旧的 `.vault.keys.tmp-*` 副本。
+#[test]
+fn store_cleans_up_stale_temporary_key_files() {
+    let dir = TempDir::create("stale-tmp-store");
+    let store = KeysStore::open(dir.join("vault.keys"));
+    let stale = dir.join(".vault.keys.tmp-deadbeef");
+    fs::write(&stale, b"stale-key-file-copy").expect("写残留临时文件");
+
+    store.store(&sample_file(0), &DB_KEY).expect("写入应成功");
+
+    assert!(!stale.exists(), "store 必须清理陈旧的临时密钥文件副本");
+
+    // 不得误删非临时文件。
+    let keep = dir.join("keep.me");
+    fs::write(&keep, b"keep").expect("写普通文件");
+    store
+        .store(&sample_file(1), &DB_KEY)
+        .expect("再次写入应成功");
+    assert!(keep.exists(), "清理只能作用于匹配命名的临时文件");
+}
+
+/// `load` 必须清理同目录下陈旧的 `.vault.keys.tmp-*` 副本。
+#[test]
+fn load_cleans_up_stale_temporary_key_files() {
+    let dir = TempDir::create("stale-tmp-load");
+    let store = KeysStore::open(dir.join("vault.keys"));
+    store.store(&sample_file(0), &DB_KEY).expect("写入应成功");
+    let stale = dir.join(".vault.keys.tmp-deadbeef");
+    fs::write(&stale, b"stale-key-file-copy").expect("写残留临时文件");
+
+    store.load(&DB_KEY).expect("读取应成功");
+
+    assert!(!stale.exists(), "load 必须清理陈旧的临时密钥文件副本");
+}

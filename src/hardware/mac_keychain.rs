@@ -193,7 +193,7 @@ impl HardwareProvider for MacKeychainProvider {
                 return Ok(key);
             }
             let mut new_key = [0u8; DB_KEY_LEN];
-            rand::thread_rng().fill_bytes(&mut new_key);
+            rand::rngs::OsRng.fill_bytes(&mut new_key);
             let key = Zeroizing::new(new_key);
             Self::native_set(&account, &key)?;
             Ok(key)
@@ -209,7 +209,7 @@ impl HardwareProvider for MacKeychainProvider {
                 return Ok(Zeroizing::new(**existing));
             }
             let mut new_key = [0u8; DB_KEY_LEN];
-            rand::thread_rng().fill_bytes(&mut new_key);
+            rand::rngs::OsRng.fill_bytes(&mut new_key);
             let key = Zeroizing::new(new_key);
             store.insert(account, key.clone());
             Ok(key)

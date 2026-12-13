@@ -1,7 +1,7 @@
 # 地图：sqlite-envelope-vault 数据文件安全加固
 
 labels: `wayfinder:map`
-status: open
+status: closed
 created: 2026-12-10
 
 ## Destination

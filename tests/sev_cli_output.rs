@@ -570,3 +570,223 @@ fn write_failure_message_says_file_may_be_incomplete() {
     let _ = fs::remove_dir(&dir);
     let _ = fs::remove_file(&path);
 }
+
+// ---------------------------------------------------------------------------
+// 输出路径身份：字面路径不同但指向同一文件时必须拒绝
+// ---------------------------------------------------------------------------
+
+/// 指向 `.keys` 的符号链接不能被当作合法输出路径。
+///
+/// 失效模式：`-output` 与 `-db` 的字面比较通过，但 `File::create` 跟随
+/// 符号链接截断密钥文件，金库永久打不开。
+#[cfg(unix)]
+#[test]
+fn output_symlink_to_keys_is_rejected() {
+    let path = seed_vault(
+        "out-symlink-keys",
+        "CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (1);",
+    );
+    let keys = path.with_extension("keys");
+    let before_db = fs::read(&path).expect("读 db");
+    let before_keys = fs::read(&keys).expect("读 keys");
+    let link = temp_path("out-symlink-keys-link", "csv");
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&keys, &link).expect("创建符号链接");
+
+    let (code, _out, err) = query_to(&path, "SELECT id FROM t", &link);
+
+    assert_ne!(
+        code, 0,
+        "指向 .keys 的输出路径必须拒绝，实际退出 0；stderr: {err}"
+    );
+    assert_eq!(
+        fs::read(&path).expect("读 db"),
+        before_db,
+        "被拒绝的操作不得改动数据库"
+    );
+    assert_eq!(
+        fs::read(&keys).expect("读 keys"),
+        before_keys,
+        "被拒绝的操作不得改动密钥文件"
+    );
+
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_file(&keys);
+    let _ = fs::remove_file(&path);
+}
+
+/// 指向数据库的符号链接不能被当作合法输出路径。
+#[cfg(unix)]
+#[test]
+fn output_symlink_to_db_is_rejected() {
+    let path = seed_vault(
+        "out-symlink-db",
+        "CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (1);",
+    );
+    let before = fs::read(&path).expect("读 db");
+    let link = temp_path("out-symlink-db-link", "json");
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&path, &link).expect("创建符号链接");
+
+    let (code, _out, err) = query_to(&path, "SELECT id FROM t", &link);
+
+    assert_ne!(
+        code, 0,
+        "指向数据库的输出路径必须拒绝，实际退出 0；stderr: {err}"
+    );
+    assert_eq!(
+        fs::read(&path).expect("读 db"),
+        before,
+        "被拒绝的操作不得改动数据库"
+    );
+
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_file(path.with_extension("keys"));
+    let _ = fs::remove_file(&path);
+}
+
+/// `sub/../v.csv` 与 `v.csv` 是同一个文件，必须拒绝。
+///
+/// 这是字面比较的另一个绕过：组件序列不同，但规范化后相同。
+#[test]
+fn output_path_equivalent_to_db_is_rejected() {
+    let path = seed_vault(
+        "out-equiv-db",
+        "CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (1);",
+    );
+    let keys = path.with_extension("keys");
+    let db_csv = path.with_extension("csv");
+    fs::rename(&path, &db_csv).expect("把 db 改名成 .csv");
+    let before = fs::read(&db_csv).expect("读 db");
+
+    let sub = std::env::temp_dir().join(format!("sev-output-equiv-sub-{}", std::process::id()));
+    fs::create_dir_all(&sub).expect("创建子目录");
+    let out = sub.join("..").join(db_csv.file_name().expect("文件名"));
+
+    let (code, _out, err) = query_to(&db_csv, "SELECT id FROM t", &out);
+
+    assert_ne!(
+        code, 0,
+        "指向数据库的等价路径必须拒绝，实际退出 0；stderr: {err}"
+    );
+    assert_eq!(
+        fs::read(&db_csv).expect("读 db"),
+        before,
+        "被拒绝的操作不得改动数据库"
+    );
+
+    let _ = fs::remove_dir_all(&sub);
+    let _ = fs::remove_file(&keys);
+    let _ = fs::remove_file(&db_csv);
+}
+
+/// 没有返回列的语句写 JSON 时必须是 `[]`，不能是 0 字节文件。
+#[test]
+fn no_column_statement_writes_an_empty_json_array() {
+    let path = seed_vault("no-column-json", "CREATE TABLE t(id INTEGER);");
+    let out = temp_path("no-column-json-out", "json");
+
+    let (code, _stdout, stderr) = query_to(&path, "INSERT INTO t VALUES (1)", &out);
+
+    assert_eq!(code, 0, "INSERT 应成功；stderr: {stderr}");
+    let body = read_out(&out);
+    assert_eq!(
+        body.trim(),
+        "[]",
+        "无返回列语句的 JSON 输出必须是 []，实际 {body:?}"
+    );
+
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(path.with_extension("keys"));
+    let _ = fs::remove_file(&path);
+}
+
+/// 第 2 条语句失败时，已创建的 `-output` 文件必须被点名「可能不完整」。
+#[test]
+fn failed_statement_marks_output_as_incomplete() {
+    let path = seed_vault(
+        "partial-output",
+        "CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (1);",
+    );
+    let out = temp_path("partial-output-file", "json");
+    fs::write(&out, b"PREVIOUS").expect("写旧内容");
+
+    let (code, _stdout, err) = query_to(&path, "SELECT 1 AS a; SELECT * FROM no_such_table;", &out);
+
+    assert_eq!(code, 4, "第 2 条语句失败应报 SQL 错误；stderr: {err}");
+    assert!(
+        err.contains(&out.display().to_string()),
+        "错误必须点明输出路径，实际 stderr: {err}"
+    );
+    assert!(
+        err.contains("不完整"),
+        "已写入半成品时必须提示文件可能不完整，实际 stderr: {err}"
+    );
+
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(path.with_extension("keys"));
+    let _ = fs::remove_file(&path);
+}
+
+/// `-output` 文件与金库文件一样是敏感资产，必须是 0600。
+#[cfg(unix)]
+#[test]
+fn output_file_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = seed_vault(
+        "out-perms",
+        "CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (1);",
+    );
+    let out = temp_path("out-perms-file", "csv");
+
+    let (code, _stdout, err) = query_to(&path, "SELECT id FROM t", &out);
+    assert_eq!(code, 0, "查询应成功；stderr: {err}");
+
+    let mode = fs::metadata(&out).expect("读输出文件").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "输出文件权限应为 0600，实际 {mode:o}");
+
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(path.with_extension("keys"));
+    let _ = fs::remove_file(&path);
+}
+
+/// 多个结果集写同一个 `-output` 文件会产出非法 JSON/多段 CSV，必须拒绝。
+#[test]
+fn multiple_result_sets_with_output_are_rejected() {
+    let path = seed_vault(
+        "multi-result",
+        "CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (1);",
+    );
+    let out = temp_path("multi-result-file", "json");
+
+    let (code, _stdout, err) = query_to(&path, "SELECT id FROM t; SELECT id FROM t;", &out);
+
+    assert_ne!(code, 0, "多结果集写 -output 必须拒绝，实际退出 0");
+    assert!(
+        err.contains("多结果集") || err.contains("多个结果集"),
+        "错误信息应点明多结果集，实际 stderr: {err}"
+    );
+
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(path.with_extension("keys"));
+    let _ = fs::remove_file(&path);
+}
+
+/// `CREATE TRIGGER` 的 `BEGIN…END` 内部分号不能被当作语句边界。
+#[test]
+fn trigger_ddl_is_not_split_at_internal_semicolons() {
+    let path = seed_vault("trigger-ddl", "CREATE TABLE t(id INTEGER);");
+    let out = temp_path("trigger-ddl-out", "csv");
+
+    let sql = "CREATE TABLE log(id INTEGER);\n\
+               CREATE TRIGGER trg AFTER INSERT ON t BEGIN\n\
+                 INSERT INTO log VALUES (new.id);\n\
+               END;";
+    let (code, _stdout, err) = query_to(&path, sql, &out);
+
+    assert_eq!(code, 0, "触发器 DDL 必须整体执行成功；stderr: {err}");
+
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_file(path.with_extension("keys"));
+    let _ = fs::remove_file(&path);
+}

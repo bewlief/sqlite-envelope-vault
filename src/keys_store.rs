@@ -43,7 +43,7 @@
 //! - **断电恢复**：§5.1 要求按平台做故障注入测试，那是阶段 6。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::keys_file::{self, KeysFile, DB_KEY_LEN, MAC_LEN};
@@ -146,11 +146,20 @@ impl KeysStore {
     /// - [`KeysStoreError::Format`]：结构不符合规范（含截断、超大、槽数非法）；
     /// - [`KeysStoreError::AuthenticationFailed`]：认证码与 `db_key` 不匹配。
     pub fn load(&self, db_key: &[u8; DB_KEY_LEN]) -> Result<KeysFile, KeysStoreError> {
-        let bytes = fs::read(&self.path)?;
+        let bytes = self.load_raw()?;
         verify_bytes(&bytes, db_key)?;
         // 验证通过后再解析一次。重复解析的代价是一次 360 字节的切片扫描，
         // 换来的是「返回值一定经过验证」这条不变量不必靠注释维持。
         KeysFile::parse(&bytes).map_err(KeysStoreError::Format)
+    }
+
+    /// 读取原始字节：**先做 A1 上限检查**，并清理陈旧的临时密钥文件。
+    ///
+    /// 公开的 `load` 会在这之后验证认证码；`Vault::unlock` 需要原始字节
+    /// 稍后验证 HMAC，所以共用这一个入口，避免出现「忘了先查大小」的第二条路径。
+    pub(crate) fn load_raw(&self) -> Result<Vec<u8>, KeysStoreError> {
+        cleanup_stale_temp_files(&self.path)?;
+        read_bytes_checked(&self.path)
     }
 
     /// 原子写入密钥文件。
@@ -170,6 +179,10 @@ impl KeysStore {
     pub fn store(&self, file: &KeysFile, db_key: &[u8; DB_KEY_LEN]) -> Result<(), KeysStoreError> {
         let target = self.path.as_path();
         let dir = parent_dir(target)?;
+
+        // §9.5：打开/写入前按命名规则清理陈旧临时文件。SIGKILL 会绕过
+        // `store` 的失败分支，留下的临时文件本身可能是一份完整的凭证文件。
+        cleanup_stale_temp_files(target)?;
 
         // serialize 自带写出前校验：非法内容在触碰文件系统之前就被挡住，
         // 不会先写出一份临时文件再在回读验证时失败。
@@ -253,7 +266,7 @@ fn sign(
 /// 变成可行攻击，而 `create_new` 只能挡住名字**已存在**的情况。
 fn temp_path_for(target: &Path) -> PathBuf {
     let mut suffix = [0u8; TEMP_SUFFIX_BYTES];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut suffix);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut suffix);
     let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
 
     let stem = target.file_name().map_or_else(
@@ -316,8 +329,67 @@ fn enforce_owner_only(file: &File) -> io::Result<()> {
 /// 验证的是**磁盘上的字节**，不是内存里那份。这一步存在的意义就是抓住
 /// 「写下去的和读回来的不一样」—— 短写、介质错误、并发篡改都落在这里。
 fn verify_on_disk(tmp_path: &Path, db_key: &[u8; DB_KEY_LEN]) -> Result<(), KeysStoreError> {
-    let bytes = fs::read(tmp_path)?;
+    let bytes = read_bytes_checked(tmp_path)?;
     verify_bytes(&bytes, db_key)
+}
+
+/// 读取文件，但**绝不分配超过 A1 上限**。
+///
+/// 先看 `metadata().len()` 再打开：超大文件（包括 000 权限、根本读不了的
+/// 文件）在 `File::open` 之前就被拒绝。打开之后仍然用 `take` 限长，
+/// 防止 metadata 与读取之间的竞态把文件改大。
+fn read_bytes_checked(path: &Path) -> Result<Vec<u8>, KeysStoreError> {
+    let declared = fs::metadata(path)?.len();
+    if declared > keys_file::MAX_FILE_SIZE as u64 {
+        return Err(KeysStoreError::Format(keys_file::KeysFileError::TooLarge {
+            size: usize::try_from(declared).unwrap_or(usize::MAX),
+            limit: keys_file::MAX_FILE_SIZE,
+        }));
+    }
+
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take(keys_file::MAX_FILE_SIZE as u64 + 1);
+    limited.read_to_end(&mut bytes)?;
+
+    if bytes.len() > keys_file::MAX_FILE_SIZE {
+        return Err(KeysStoreError::Format(keys_file::KeysFileError::TooLarge {
+            size: bytes.len(),
+            limit: keys_file::MAX_FILE_SIZE,
+        }));
+    }
+    Ok(bytes)
+}
+
+/// 清理同目录下陈旧的 `.{stem}.tmp-*` 临时密钥文件。
+///
+/// §9.5 要求「临时文件按命名规则清理」；§5.2 要求不保留任何可用的密钥文件
+/// 副本。只删除**普通文件**：符号链接与目录一律跳过，避免清理动作本身
+/// 成为写穿/删除的入口。删除失败按尽力而为处理 —— 真正的读取/写入错误
+/// 会在后续步骤暴露，不在这里掩盖。
+fn cleanup_stale_temp_files(target: &Path) -> Result<(), KeysStoreError> {
+    let parent = match target.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let stem = target.file_name().map_or_else(
+        || "vault.keys".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let prefix = format!(".{stem}.tmp-");
+
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let _ = fs::remove_file(entry.path());
+    }
+    Ok(())
 }
 
 /// 解析并验证一段字节。
@@ -336,14 +408,13 @@ fn sync_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// 非 unix 平台没有 F_FULLFSYNC 的等价物，退化为 `sync_all`。
-///
-/// design.md §5.1 明确要求按平台分别验证同步语义；Windows 的
-/// `FlushFileBuffers` 与 `ReplaceFile` 语义尚未验证，因此本 crate
-/// 目前只在 macOS 上受支持。
+/// 非 unix 平台：同步语义尚未验证，**显式失败**而不是静默降级。
 #[cfg(not(unix))]
-fn sync_file(file: &File) -> io::Result<()> {
-    file.sync_all()
+fn sync_file(_file: &File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "文件同步语义尚未在非 Unix 平台验证；拒绝静默降级",
+    ))
 }
 
 /// macOS 专用：`F_FULLFSYNC`。
@@ -378,8 +449,11 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     handle.sync_all()
 }
 
-/// 非 unix 平台：目录同步语义未验证，暂不做（design.md §5.1）。
+/// 非 unix 平台：目录同步语义未验证，**显式失败**而不是静默跳过。
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "目录同步语义尚未在非 Unix 平台验证；拒绝静默降级",
+    ))
 }

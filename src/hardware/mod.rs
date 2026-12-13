@@ -85,7 +85,8 @@ pub mod hardware_providers {
 pub trait HardwareProvider: Send + Sync {
     /// 提供商标识，取值见 [`hardware_providers`]。
     ///
-    /// 该字节写入信封头 Slot 2 的 Provider 字段，用于打开时校验提供商是否匹配。
+    /// 历史信封格式把该字节写入头部 Slot 2；新 `vault.keys` v1 的硬件槽
+    ///（slot_id=3）尚未接线，`provider_id` 目前只用于历史/测试路径。
     fn provider_id(&self) -> u8;
 
     /// 人类可读的提供商名称，用于诊断信息与日志。

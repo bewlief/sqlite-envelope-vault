@@ -509,28 +509,25 @@ debug 构建下同项 2358 ms，相差约 18 倍。
 
 ## 五、文档
 
-- `VERIFICATION.md` —— 实际执行过的检查与真实结果，含溯源锚定
-- `design.md` —— **当前已实现方案**（自定义 VFS + 逐页 AEAD）的设计，已修正四处缺陷
-- `README.md` —— 入口
+- `VERIFICATION.md` —— 历史验证报告（旧自定义 VFS 架构，2026-12-06），保留作证据。
+- `design.md` —— **历史设计**（信封 v5，自定义 VFS），已被 SQLCipher 架构取代。
+- `README.md` —— 入口。
 
-### 进行中：迁移到 SQLCipher（分支 `feat/sqlcipher-envelope`）
+### 已落地：SQLCipher 迁移（分支 `feat/sqlcipher-envelope`）
 
-上面三份文档描述的是**当前已实现**的方案。以下两份描述**目标方案**，
-两者都还没落地成代码：
+当前 HEAD（`9797f3b`）已实现并交付：
 
-- `docs/rust-vault-sqlcipher-envelope-design.md` —— 架构草案 v1.1。
-  目标：随机 DB_KEY + Argon2id 派生 KEK + AEAD 密钥槽 + 独立 `vault.keys`
-  + SQLCipher。**删除**自定义 VFS 与页面加密层。
-  它自己规定了实现顺序（§15）：先冻结格式与状态机，再验证 SQLCipher 集成，
-  最后才迁移业务数据。
+- `docs/rust-vault-sqlcipher-envelope-design.md` —— 架构方案 v1.1。
+  随机 DB_KEY + Argon2id 派生 KEK + AEAD 密钥槽 + 独立 `vault.keys`
+  + SQLCipher Raw Key。
+- `docs/specs/vault-keys-format-v1.md` —— `vault.keys` v1 冻结字节格式，
+  阶段 3 已实现（A1–A14、71B AAD、头部 HMAC、原子更新）。
+- 新 `Vault` / `UnlockedVault` 生命周期、单实例 `flock`、凭据轮换、
+  `sev` CLI（show/create/query）均已落地；旧 `envelope`/`vfs`/`vault_legacy`
+  已删除。
 
-- `docs/specs/vault-keys-format-v1.md` —— **阶段 1 交付物**，`vault.keys`
-  的字节级格式规范 v1。头部 52 字节 + 每槽 92 字节 + 尾部 32 字节 HMAC，
-  全部定长无变长字段。含四阶段解析顺序（结构检查全部先于任何 KDF）、
-  状态机、原子更新协议、威胁模型边界。
-  **状态是「冻结草案，待评审」**，第 12 节列了 4 个未决项，
-  其中「硬件槽是否保留」会影响格式主体。
+**仍未完成**：阶段 5（备份/恢复）与阶段 6（分平台故障注入、部分审计测试），
+逐项记录在 `docs/phase6-debts.md`。
 
-> ⚠️ 这两份文档与 `design.md` **描述的是互斥的两套实现**。读代码前先确认
-> 自己在哪个分支：`dev` 上是自定义 VFS 方案，`feat/sqlcipher-envelope`
-> 上目前只有文档、尚无 SQLCipher 代码。
+> `dev` 上仍是旧自定义 VFS 方案；`feat/sqlcipher-envelope` 已是新实现，
+> 不再只是文档。读代码前先确认所在分支。

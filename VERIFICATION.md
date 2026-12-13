@@ -1,5 +1,10 @@
 # 验证报告：信封加密 SQLite 模块
 
+> **历史文档（2026-12-06）**：本报告针对旧的自定义 VFS / 信封 v5 架构。
+> HEAD 已改用 SQLCipher + 独立 `vault.keys`；当前验证基线是
+> `scripts/check.sh --full` 与 `docs/specs/vault-keys-format-v1.md`。
+> 本报告保留作历史证据，不再描述 HEAD 的实现。
+
 生成日期 2026-12-06。本报告只记录**实际执行过**的检查与其真实结果。
 
 ## 一、资料权威层级

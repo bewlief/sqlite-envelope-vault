@@ -1,7 +1,7 @@
 # 地图：`sev` CLI 重构
 
 labels: `wayfinder:map`
-status: open
+status: closed
 created: 2026-12-11
 
 ## Destination

@@ -39,7 +39,6 @@
 //!
 //! # 不在本层的事
 //!
-//! - `change_password` / `reset_recovery`（§7.1）属阶段 4c；
 //! - 硬件槽解锁：格式的槽布局里没有 provider / key_id 字段
 //!   （`slot_id | version | reserved u16 | salt | nonce | wrapped`），
 //!   所以本层只处理密码槽与恢复槽。
@@ -71,7 +70,11 @@ pub const APP_SCHEMA_VERSION: u32 = 1;
 /// （12 字节）被误判成 12 字符而通过，也会让 12 个中文字（36 字节）被算成 36。
 /// 两个方向都错，所以这条有专门的测试盯着。
 ///
-/// # 为什么只在建库时强制
+/// # 为什么 create 与 change_password 强制，unlock 不强制
+///
+/// 两个「新凭据写入」入口必须强制：`create` 决定新库的第一条凭据，
+/// `change_password` 决定后续凭据 —— 否则用户可以建一个强口令库，
+/// 再一键改成 1 字符口令，把策略绕过。
 ///
 /// [`Vault::unlock`] **绝不**强制这一条：任何能解开 DB_KEY 的凭据都必须被接受。
 /// 在 open 时加门槛**安全性上收益为零** —— Argon2id（64 MiB / 3 轮 / 4 通道）
@@ -158,11 +161,11 @@ pub enum VaultError {
     ///
     /// `create` 拒绝覆盖已有金库 —— 静默销毁一个金库比报错糟糕得多。
     AlreadyExists,
-    /// 新建口令太短。只携带**计数**，绝不携带口令本身。
+    /// 新建或轮换的口令太短。只携带**计数**，绝不携带口令本身。
     ///
-    /// 只在 [`Vault::create`] 强制；[`Vault::unlock`] **绝不**强制 ——
-    /// 在打开路径上加长度门槛安全性收益为零，却会把早期建的弱口令库
-    /// 变成打不开的库，那是把安全策略变成数据丢失。
+    /// 在 [`Vault::create`] 与 [`UnlockedVault::change_password`] 强制；
+    /// [`Vault::unlock`] **绝不**强制 —— 在打开路径上加长度门槛安全性收益为零，
+    /// 却会把早期建的弱口令库变成打不开的库，那是把安全策略变成数据丢失。
     WeakPassword {
         /// 实际提供的字符数。
         provided: usize,
@@ -416,10 +419,13 @@ impl Vault {
         // 这样「两个实例同时解锁」时只有一个能走到解包那一步。
         let instance_lock = InstanceLock::acquire(&self.db_path)?;
 
-        let bytes = match fs::read(&self.keys_path) {
+        let store = KeysStore::open(&self.keys_path);
+        let bytes = match store.load_raw() {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VaultError::NotFound),
-            Err(e) => return Err(VaultError::Keys(KeysStoreError::Io(e))),
+            Err(KeysStoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(VaultError::NotFound);
+            }
+            Err(e) => return Err(VaultError::Keys(e)),
         };
 
         // §6.1：头部认证码的密钥由 DB_KEY 派生，所以**解出 DB_KEY 之前
@@ -500,6 +506,8 @@ impl UnlockedVault {
     ///
     /// 只动密码槽：恢复槽原样保留，旧恢复码继续可用。
     ///
+    /// 新口令必须满足创建期强度门槛（≥12 字符）；弱口令在触碰磁盘之前被拒绝。
+    ///
     /// # 错误
     ///
     /// - [`VaultError::SlotMissing`]：文件里没有密码槽（被篡改或损坏）；
@@ -523,6 +531,12 @@ impl UnlockedVault {
 
     /// §7.1 的凭据轮换：只重包装 `slot_id` 那一个槽。
     fn rotate_credential(&self, slot_id: u8, new_credential: &str) -> Result<(), VaultError> {
+        // 与 create 同一条强度策略：轮换也是「新凭据写入」的入口。
+        // 在触碰磁盘之前拒绝，弱凭据不会留下任何痕迹。
+        if slot_id == SLOT_ID_PASSWORD {
+            validate_password_strength(new_credential)?;
+        }
+
         let store = KeysStore::open(self.vault.keys_path());
 
         // 从磁盘读回**当前**内容并验证认证码，而不是用内存里的副本：
@@ -633,8 +647,11 @@ fn unwrap_db_key(
 }
 
 /// CSPRNG 填充一个定长数组。
+///
+/// 用 `OsRng` 而不是 `thread_rng`：DB_KEY、vault_uuid 与 salt 是长期密钥
+/// 材料，直接取操作系统 CSPRNG，不经过用户态 PRNG 的缓冲与派生。
 fn random_array<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut out);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut out);
     out
 }

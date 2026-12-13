@@ -1,0 +1,26 @@
+# `cargo deny check` 的许可证策略。
+#
+# 这是覆盖当前依赖树的宽松允许列表；新增依赖若引入未列出的许可证，
+# cargo-deny 会失败，要求显式评审后再加入。包自身的 license/MSRV 仍未声明，
+# 见 docs/phase6-debts.md。
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+    "blessing",
+]
+confidence-threshold = 0.9
+# 本工作区 crate 标记为 publish = false；包级 license 由项目所有者后续决定，
+# 不在依赖许可证检查里替它选一个。
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"

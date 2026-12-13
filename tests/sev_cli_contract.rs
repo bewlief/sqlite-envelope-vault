@@ -6,8 +6,8 @@
 //! 弱口令、三层诊断、数据区摧毁），它现在是绿的，是回归基线。
 //!
 //! 本文件守的是 [sev CLI 重构地图](../docs/wayfinder/sev-cli-redesign.md)
-//! 四张票定下、但**代码还没实现**的契约。按 `CLAUDE.md` §2.2 的 TDD 门禁，
-//! 这些测试**先于实现落地**，所以本文件整体是红的 —— 那是预期的 RED，不是失败。
+//! 四张票定下的契约。2026-12-13 这些契约已实现，本文件是绿色回归基线；
+//! 文中保留的 RED 说明是历史过程记录，不再适用于当前 HEAD。
 //!
 //! 用例编号对应 [sev-04](../docs/wayfinder/tickets/sev-04-cli-test-surface.md)
 //! 的清单。输出格式那 15 条（10–24）在 `sev_cli_output.rs`。
@@ -140,7 +140,7 @@ fn missing_password_is_rejected() {
     let path = create_vault("missing-pw");
 
     let (code, _out, err) = run_sev(
-        &["--action=check", &format!("--file={}", path.display())],
+        &["--action=show", &format!("--file={}", path.display())],
         Some(""),
     );
 
@@ -172,7 +172,7 @@ fn password_arg_and_stdin_are_mutually_exclusive() {
 
     let (code, _out, err) = run_sev(
         &[
-            "--action=check",
+            "--action=show",
             &format!("--file={}", path.display()),
             &format!("--password={PASSWORD}"),
             "--password-stdin",
@@ -611,4 +611,21 @@ fn recovery_arg_and_stdin_are_mutually_exclusive() {
         !path.exists(),
         "报错后不得留下文件 —— 否则用户会看到一个救灾码来源不明的库"
     );
+}
+
+/// 空格分隔的取值形式必须可用（`-action show -db path`）。
+#[test]
+fn space_separated_options_are_accepted() {
+    let path = create_vault("space-args");
+    let db = path.display().to_string();
+
+    let (code, _out, err) = run_sev(
+        &["-action", "show", "-db", &db, "-password", PASSWORD],
+        None,
+    );
+
+    assert_eq!(code, 0, "空格分隔参数应被接受，实际 {code}。stderr: {err}");
+
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("keys"));
 }

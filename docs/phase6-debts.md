@@ -113,3 +113,73 @@ journal 能不能被正确重放，而不是取决于明文泄露。
 `src/hardware/` 里的提供商实现仍然可用（它们是通用的钥匙串访问，
 已在 2026-12-12 与 `envelope` 解耦），但没有任何金库路径会用到它们。
 `lib.rs` 仍然导出它们，并在模块文档里写明这一点。
+
+---
+
+## 2026-12-13 补齐的欠账与限制
+
+以下缺口在 2026-12-13 的代码评审中确认；它们**不是**已被修复的项，
+而是必须在后续 ticket 中处理或显式裁决的事项。
+
+### 阶段 5：备份与恢复（未实现）
+
+design 草案 §12 阶段 5 要求「一致性备份与恢复」和「旧格式迁移策略」。
+当前 `Vault`/`sev` 都没有备份/恢复 API；`lib.rs` 只声明「尚未支持」。
+需要单独设计：在线备份（SQLCipher backup API）vs 关闭后复制、
+备份目录权限、恢复前验证（keys 可解包 + UUID 匹配）、失败回滚。
+旧格式迁移已由 wayfinder Notes §4 明确排除，但备份/恢复没有被豁免。
+
+### 分平台故障注入（阶段 6，部分未做）
+
+`tests/keys_store_atomic.rs` 覆盖了进程内 rename 失败、只读目录与符号链接目标；
+2026-12-13 评审还用 SIGKILL 手工验证了轮换中途崩溃会留下完整的
+`.vault.keys.tmp-*` 副本，并已加入「打开/写入前清理陈旧临时文件」的修复与测试。
+仍未做：真断电/`F_FULLFSYNC` 持久性、Windows `ReplaceFile`/`FlushFileBuffers`、
+Linux 目录 fsync 的崩溃恢复；这些需要按平台分别执行并记录结果。
+
+### 非 Unix 平台
+
+`flock`、文件同步与目录同步在非 Unix 上现在**显式返回
+`Unsupported` 错误**，不再静默降级。Windows/Linux 的等效原语实现与验证
+仍需独立 ticket。
+
+### 恢复码强度（库层）
+
+`Vault::create` / `reset_recovery` 接受调用方给出的任意字符串；
+`sev` CLI 只校验英文 BIP-39 24 词。库层的恢复码格式/熵策略仍未定
+（见 ticket 06 的「顺带发现但未修」）。在定案前，直接调用库的调用方
+必须自行保证恢复码来自 CSPRNG 且具有足够熵。
+
+### 测试强度与覆盖率
+
+- 2026-12-13 修复前的全量变异结果：237 个变异体，164 caught / 27 missed /
+  0 timeout / 46 unviable，kill rate **85.86%**；`keys_store.rs` 与 `db.rs`
+  的 kill rate 仅约 41–43%，集中在 fsync/回读验证/身份错误路径。
+- 已补充：孤儿文件、UUID 一致性、NotFound 映射、错误 Display/source、
+  Debug 无密钥、A1/A6 边界、reserved=0、畸形 keys 属性测试等。
+- 线覆盖率（修复前）84.40%；`bin/sev.rs` 73.95%、`db.rs` 73.20% 仍低于 80%。
+- 分支覆盖率无法在 stable 上测量（`-Z coverage-options=branch` 需要 nightly）。
+- 仍无法用测试直接发现 `sync_file`/`verify_on_disk` 被禁用——需要故障注入接缝。
+
+### 多语句 SQL 解析（限制）
+
+`split_statements` 现在跟踪 `CREATE TRIGGER … BEGIN…END`（含 `CASE…END`），
+但**不是** SQLite 原生解析器：`[]` 标识符内的分号、未来新增的语法仍可能误切。
+`-output` 现在拒绝多个结果集（避免非法 JSON/多段 CSV）。
+彻底修法是使用 SQLite `sqlite3_prepare_v2` 的 tail 指针逐条解析；
+本仓库当前没有公开的 rusqlite tail API，需要 FFI 或上游支持。
+
+### MSRV / 许可证元数据
+
+`Cargo.toml` 仍未声明 `rust-version` 与包级 `license`；本次只增加了
+`deny.toml` 的依赖许可证允许列表。MSRV 必须在目标工具链上实测后写入，
+不能凭当前 1.99.1 猜测。
+
+### CI / 远端
+
+本仓库没有远端与 CI；第二平台/第二环境复跑只能手工完成。
+
+### 恢复码/口令的 CLI 零化
+
+`sev` 现在用 `Zeroizing<String>` 保存口令来源；库层 `&str` 参数无法保证
+调用方缓冲区的清零，设计 §10 的「尽可能清理」仍是平台级尽力而为。

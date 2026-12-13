@@ -241,3 +241,31 @@ fn open_with_a_different_db_key_cannot_read_the_data() {
 fn hex_of(bytes: &[u8; keys_file::DB_KEY_LEN]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// `VaultDb` 的 Debug 只报路径，不报密钥材料；空实现会被这条抓住。
+#[test]
+fn vault_db_debug_reports_the_path_and_no_key_material() {
+    let dir = TempDir::create("db-debug");
+    let path = dir.join("v.db");
+    let db = VaultDb::create(&path, &DB_KEY, &identity(UUID_A)).expect("建库");
+
+    let debug = format!("{db:?}");
+
+    assert!(debug.contains("VaultDb"), "Debug 应包含类型名: {debug}");
+    assert!(debug.contains("v.db"), "Debug 应包含路径: {debug}");
+    assert!(
+        !debug.to_ascii_lowercase().contains(&hex_of(&DB_KEY)),
+        "Debug 不得包含 DB_KEY: {debug}"
+    );
+}
+
+/// 错误文案与 source 链必须有测试，避免被替换成空实现。
+#[test]
+fn db_error_display_and_source_are_meaningful() {
+    let missing = DbError::DatabaseMissing;
+    assert!(missing.to_string().contains("数据库文件不存在"));
+    assert!(std::error::Error::source(&missing).is_none());
+
+    let mismatched = DbError::IdentityMissing;
+    assert!(mismatched.to_string().contains("vault_identity"));
+}

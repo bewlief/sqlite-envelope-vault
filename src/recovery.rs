@@ -51,7 +51,7 @@ impl RecoveryKey {
     /// 256-bit 熵 + 8-bit SHA-256 校验和，与比特币生态的助记词完全兼容。
     pub fn generate_bip39_24_words() -> String {
         let mut entropy = [0u8; ENTROPY_BYTES];
-        rand::thread_rng().fill_bytes(&mut entropy);
+        rand::rngs::OsRng.fill_bytes(&mut entropy);
         let indices = Self::entropy_to_indices(&entropy);
         Self::indices_to_words(&indices, &ENGLISH_WORDS)
     }
@@ -85,7 +85,7 @@ impl RecoveryKey {
     /// 与英文版共用同一套熵与校验和方案，仅词表不同。
     pub fn generate_bip39_chinese_24() -> String {
         let mut entropy = [0u8; ENTROPY_BYTES];
-        rand::thread_rng().fill_bytes(&mut entropy);
+        rand::rngs::OsRng.fill_bytes(&mut entropy);
         let indices = Self::entropy_to_indices(&entropy);
         Self::indices_to_words(&indices, &CHINESE_WORDS)
     }
@@ -137,7 +137,7 @@ impl RecoveryKey {
     /// 第 24 位是加权模 32 校验符，能捕获单字手误与相邻字符错位。
     pub fn generate_filevault_key() -> String {
         let mut raw = [0u8; 15];
-        rand::thread_rng().fill_bytes(&mut raw);
+        rand::rngs::OsRng.fill_bytes(&mut raw);
 
         let mut chars: Vec<char> = Vec::with_capacity(FILEVAULT_CHAR_COUNT);
         let mut bit_buf: u64 = 0;

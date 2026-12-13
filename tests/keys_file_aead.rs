@@ -17,7 +17,7 @@
 //! - 包装 → 解包的往返
 //! - 错误 KEK / 篡改密文 / 篡改 AAD 三条失败路径
 //! - **失败错误必须统一**（规范 §7 B3）
-//! - 每次包装使用全新的 salt 与 nonce
+//! - 每次包装使用全新的 nonce；salt 由调用方选定，`seal` 不改写它
 
 use sqlite_envelope_vault::keys_file::{self, KdfParams, KeySlot, KeysFileError};
 use zeroize::Zeroizing;

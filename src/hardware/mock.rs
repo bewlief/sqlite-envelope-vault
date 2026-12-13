@@ -142,7 +142,7 @@ impl HardwareProvider for MockHardwareProvider {
         }
 
         let mut new_key = [0u8; DB_KEY_LEN];
-        rand::thread_rng().fill_bytes(&mut new_key);
+        rand::rngs::OsRng.fill_bytes(&mut new_key);
         let key = Zeroizing::new(new_key);
         state.keys.insert(hex, key.clone());
         Ok(key)

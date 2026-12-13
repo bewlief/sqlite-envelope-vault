@@ -11,7 +11,7 @@
 //! **明文**写出。
 //!
 //! 单实例锁（§9）能缓解多进程，但管不了同进程内的旁路。所以本模块是
-//! 全 crate **唯一**允许调用 `Connection::open` 的地方，并且把三件事绑死：
+//! 全 crate **唯一**允许调用 `Connection::open_with_flags` 的地方，并且把三件事绑死：
 //!
 //! 1. 用 Raw Key 语法设密钥（§4.2），不是口令形式；
 //! 2. 写入或校验 `vault_identity`（§4.3），挡住密钥文件与数据库错配；
@@ -46,9 +46,11 @@
 //! 不带语句、不带密钥、不带 SQLite 的原始消息。这一条是「不在错误里泄露密钥」
 //! 的硬要求，不是风格选择。
 
+use std::fs;
+use std::io;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::keys_file::DB_KEY_LEN;
 
@@ -98,11 +100,16 @@ pub struct VaultIdentity {
 pub enum DbError {
     /// 数据库操作失败（不含设密钥那一步，见 [`Self::RawKeyRejected`]）。
     Sqlite(rusqlite::Error),
+    /// 设置数据库文件权限失败。
+    Permissions(io::Error),
     /// Raw Key 语句执行失败。
     ///
     /// **无载荷是设计决定**，理由见模块文档：rusqlite 与 SQLite 都会把 SQL
     /// 原文回显进错误消息，而那条 SQL 含着 DB_KEY。
     RawKeyRejected,
+    /// 数据库文件不存在。`create` 可以新建文件，但 `open` 不得新建 ——
+    /// 否则一个失败的 unlock 会留下 0 字节的假库。
+    DatabaseMissing,
     /// 库里没有 `vault_identity` 表 —— 这个库不是本实现建的，
     /// 或者密钥文件与数据库错配。
     IdentityMissing,
@@ -123,9 +130,11 @@ impl std::fmt::Display for DbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sqlite(e) => write!(f, "数据库操作失败: {e}"),
+            Self::Permissions(e) => write!(f, "设置数据库文件权限失败: {e}"),
             // 恒定字符串。不带上是哪一步、哪个库、什么错误码 ——
             // 那些上下文都可能把 SQL 原文或密钥带出来。
             Self::RawKeyRejected => write!(f, "数据库密钥被拒绝"),
+            Self::DatabaseMissing => write!(f, "数据库文件不存在"),
             Self::IdentityMissing => write!(f, "数据库缺少 vault_identity 身份表"),
             Self::IdentityMismatch { found } => write!(
                 f,
@@ -141,7 +150,9 @@ impl std::error::Error for DbError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(e) => Some(e),
+            Self::Permissions(e) => Some(e),
             Self::RawKeyRejected
+            | Self::DatabaseMissing
             | Self::IdentityMissing
             | Self::IdentityMismatch { .. }
             | Self::IdentityMalformed => None,
@@ -201,7 +212,7 @@ impl VaultDb {
         db_key: &[u8; DB_KEY_LEN],
         identity: &VaultIdentity,
     ) -> Result<Self, DbError> {
-        let conn = open_with_raw_key(path, db_key)?;
+        let conn = open_with_raw_key(path, db_key, true)?;
         conn.execute_batch(CREATE_IDENTITY_TABLE)?;
         conn.execute(WRITE_IDENTITY, identity_row(identity))?;
         Ok(Self { conn })
@@ -220,7 +231,10 @@ impl VaultDb {
         db_key: &[u8; DB_KEY_LEN],
         expected: &VaultIdentity,
     ) -> Result<Self, DbError> {
-        let conn = open_with_raw_key(path, db_key)?;
+        if !path.exists() {
+            return Err(DbError::DatabaseMissing);
+        }
+        let conn = open_with_raw_key(path, db_key, false)?;
         let found = read_identity(&conn)?;
         if &found != expected {
             return Err(DbError::IdentityMismatch { found });
@@ -242,13 +256,33 @@ impl VaultDb {
 
 /// 用 SQLCipher Raw Key 语法打开数据库。
 ///
-/// 这是全 crate 唯一调用 `Connection::open` 的地方（§8.1）。
+/// 这是全 crate 唯一调用 `Connection::open_with_flags` 的地方（§8.1）。
+/// `create` 带 CREATE 标志，`open` 只带 READ_WRITE —— 后者保证
+/// 「数据库文件不存在」不会在失败的 unlock 里被静默新建。
 ///
 /// 设密钥那一步的错误一律折叠成 [`DbError::RawKeyRejected`]，不携带
 /// `rusqlite::Error` —— 理由见模块文档：rusqlite 与 SQLite 都会把 SQL 原文
 /// 回显进错误消息，而那条 SQL 含着 DB_KEY 的十六进制。
-fn open_with_raw_key(path: &Path, db_key: &[u8; DB_KEY_LEN]) -> Result<Connection, DbError> {
-    let conn = Connection::open(path)?;
+fn open_with_raw_key(
+    path: &Path,
+    db_key: &[u8; DB_KEY_LEN],
+    create: bool,
+) -> Result<Connection, DbError> {
+    let flags = if create {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let conn = Connection::open_with_flags(path, flags)?;
+
+    // 数据库文件与 vault.keys 一样是敏感资产。SQLite 按 umask 创建
+    // （通常是 0644），这里在 create 之后显式收紧到 0600。
+    #[cfg(unix)]
+    if create {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(DbError::Permissions)?;
+    }
 
     // 只含十六进制字符，不存在注入面：db_key 是字节数组，`{b:02x}` 的输出
     // 恒为 [0-9a-f]，无法构造出引号或分号。
@@ -277,19 +311,22 @@ fn read_identity(conn: &Connection) -> Result<VaultIdentity, DbError> {
             vault_uuid: uuid
                 .try_into()
                 .map_err(|_| rusqlite::Error::InvalidColumnIndex(0))?,
-            format_version: u32_to_i64(format_version)?,
-            schema_version: u32_to_i64(schema_version)?,
+            format_version: i64_to_u32(format_version)?,
+            schema_version: i64_to_u32(schema_version)?,
         })
     })
     .map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => DbError::IdentityMalformed,
         rusqlite::Error::FromSqlConversionFailure(..) => DbError::IdentityMalformed,
+        // 坏 UUID 长度与负版本号目前都折叠成 InvalidColumnIndex；
+        // 它们同样属于「身份表内容不合法」，不能落到通用 Sqlite 错误。
+        rusqlite::Error::InvalidColumnIndex(_) => DbError::IdentityMalformed,
         other => DbError::Sqlite(other),
     })
 }
 
 /// 把库里的有符号整数转回 u32。负数说明内容不合法。
-fn u32_to_i64(value: i64) -> Result<u32, rusqlite::Error> {
+fn i64_to_u32(value: i64) -> Result<u32, rusqlite::Error> {
     u32::try_from(value).map_err(|_| rusqlite::Error::InvalidColumnIndex(0))
 }
 

@@ -134,12 +134,15 @@ fn flock_exclusive(file: &File) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// 非 unix 平台：flock 不可用，退化为「不加锁」。
+/// 非 unix 平台：flock 不可用，**显式失败**而不是静默不加锁。
 ///
 /// design.md §9 要求按平台验证；Windows 的等效原语（`LockFileEx`）
-/// 语义不同（per-file-handle 且可被继承），尚未验证。
-/// 因此本 crate 目前只在 macOS/Unix 上受支持。
+/// 语义不同（per-file-handle 且可被继承），尚未验证。静默返回 `Ok`
+/// 会让「单实例约束」在非 Unix 上凭空消失，所以这里拒绝继续。
 #[cfg(not(unix))]
 fn flock_exclusive(_file: &File) -> Result<(), VaultError> {
-    Ok(())
+    Err(VaultError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "单实例锁仅在 Unix 上受支持；当前平台没有已验证的 flock 等价实现",
+    )))
 }

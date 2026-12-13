@@ -166,3 +166,13 @@ parent: [sev-cli-redesign](../sev-cli-redesign.md)
 - `-recovery-stdin` —— `-recovery=` 的 stdin 变体，仅 `create`，与 `-recovery=` 互斥
   （同决定 3 的理由：静默选一个会让脚本以为走安全路径）
 - `-help` / `-h` —— 任意 action 可用，退出 **0**，忽略其他参数
+
+## 2026-12-13 修订（实现后）
+
+- `-action=check` 已改名为 `-action=show`，且 `show` **需要口令**：
+  新架构的头部 MAC 用 DB_KEY 验证，读元数据必须先解锁。
+- `-reveal-keys` 与 DEK 指纹已删除。新架构刻意不暴露 DB_KEY
+  （`UnlockedVault` 没有公开访问器）；本票中「四个保留」与
+  sev-02 中「`--debug` 给指纹」的条目由本修订取代。
+- `-output` 只支持单个结果集；多条返回列的语句写同一文件会报用法错误。
+- 空格分隔的取值形式（`-action show -db path`，不带 `=`）现已支持。

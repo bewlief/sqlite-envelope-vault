@@ -78,6 +78,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use sqlite_envelope_vault::recovery::RecoveryKey;
 use sqlite_envelope_vault::vault::{Vault, VaultError};
+use zeroize::Zeroizing;
 
 use output::Format;
 
@@ -130,6 +131,9 @@ impl From<VaultError> for CliError {
         // 退出码 3 才能让脚本去查文件系统而不是重试口令。
         match e {
             VaultError::AuthenticationFailed => Self::Auth(e.to_string()),
+            // 弱口令是输入值不合法，属于用法错误；归到「文件问题」会让脚本
+            // 去查文件系统，而不是重新向用户要一个更强的口令。
+            VaultError::WeakPassword { .. } => Self::Usage(e.to_string()),
             other => Self::Io(other.to_string()),
         }
     }
@@ -168,7 +172,7 @@ enum Action {
 /// TTY 下口令会显示在屏幕上。详见文件头文档。
 enum PasswordSource {
     /// 命令行显式给出，会在 stderr 告警。
-    Arg(String),
+    Arg(Zeroizing<String>),
     /// 从标准输入读取一行。
     Stdin,
 }
@@ -288,6 +292,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut recovery_seen = false;
 
     let mut i = 0;
+    // 记录本轮是否从 argv[i+1] 取了值；是则循环末尾多前进一格。
+    let consumed_next = std::cell::Cell::new(false);
     while i < argv.len() {
         let raw = &argv[i];
         let (key, inline_val) = match raw.split_once('=') {
@@ -301,10 +307,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         let value = |i: usize| -> Result<String, String> {
             match inline_val.clone() {
                 Some(v) => Ok(v),
-                None => argv
-                    .get(i + 1)
-                    .cloned()
-                    .ok_or_else(|| format!("选项 {} 缺少取值", key)),
+                None => {
+                    consumed_next.set(true);
+                    argv.get(i + 1)
+                        .cloned()
+                        .ok_or_else(|| format!("选项 {} 缺少取值", key))
+                }
             }
         };
 
@@ -344,7 +352,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     return Err(PASSWORD_CONFLICT.to_string());
                 }
                 password_seen = true;
-                password = Some(PasswordSource::Arg(value(i)?));
+                password = Some(PasswordSource::Arg(Zeroizing::new(value(i)?)));
             }
             "password-stdin" => {
                 if password_seen {
@@ -390,6 +398,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             other => return Err(format!("未知选项: -{}", other)),
         }
         i += 1;
+        if consumed_next.get() {
+            i += 1;
+            consumed_next.set(false);
+        }
     }
 
     let action = action.ok_or_else(|| "缺少 -action".to_string())?;
@@ -415,9 +427,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 action_name(action)
             ));
         }
-        // 同路径会覆盖加密库 —— 破坏性，必须拒绝。
-        if out_path == &file {
-            return Err("-output 与 -db 不能是同一个文件 —— 否则查询结果会覆盖加密库".to_string());
+        // 同路径会覆盖金库 —— 破坏性，必须拒绝。
+        // 只做字面比较不够：符号链接、`..`、硬链接都能让两个不同的路径
+        // 指向同一个文件。两处都要比：数据库与配套的 .keys。
+        let keys_path = keys_path_for(&file);
+        if paths_refer_to_same_file(out_path, &file)
+            || paths_refer_to_same_file(out_path, &keys_path)
+        {
+            return Err("-output 与数据库或密钥文件指向同一文件 —— 查询结果会覆盖金库".to_string());
         }
         // 扩展名必须认识。**不静默 fallback**：那会让脚本照着错的格式解析。
         if Format::from_path(out_path).is_none() {
@@ -463,6 +480,52 @@ fn keys_path_for(db_path: &Path) -> PathBuf {
     db_path.with_extension("keys")
 }
 
+/// 两个路径是否指向同一个文件。
+///
+/// 字面比较不够：符号链接、硬链接、`..` 与不同的父目录写法都能让两个
+/// 字符串不同的路径落到同一个 inode。依次尝试：
+/// 1. 字面相等；
+/// 2. Unix 上比较 `(dev, ino)`（能识别硬链接与符号链接）；
+/// 3. 两边都能 `canonicalize` 时比较结果（跨平台识别符号链接）；
+/// 4. 规范化父目录 + 文件名（覆盖尚不存在的输出文件与 `..`）。
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+
+    normalized_path(a) == normalized_path(b)
+}
+
+/// 规范化父目录后拼回文件名；路径尚不存在时也能比较。
+fn normalized_path(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => return path.to_path_buf(),
+    };
+    let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match path.file_name() {
+        Some(name) => parent.join(name),
+        None => parent,
+    }
+}
+
 fn run(args: &Args) -> Result<(), CliError> {
     match args.action {
         Action::Show => action_show(args),
@@ -481,7 +544,7 @@ fn run(args: &Args) -> Result<(), CliError> {
     }
 }
 
-fn read_password(source: &PasswordSource) -> Result<String, CliError> {
+fn read_password(source: &PasswordSource) -> Result<Zeroizing<String>, CliError> {
     match source {
         PasswordSource::Arg(p) => {
             eprintln!(
@@ -490,7 +553,7 @@ fn read_password(source: &PasswordSource) -> Result<String, CliError> {
             );
             Ok(p.clone())
         }
-        PasswordSource::Stdin => read_stdin_line(),
+        PasswordSource::Stdin => Ok(Zeroizing::new(read_stdin_line()?)),
     }
 }
 
@@ -792,6 +855,26 @@ fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
         return Ok(());
     }
 
+    // 多个结果集写同一个 -output 文件会产出非法 JSON / 多段 CSV。
+    // `-output` 只允许单个结果集；stdout 保持现状。
+    if args.output.is_some() {
+        let mut result_sets = 0usize;
+        for stmt_sql in statements.iter() {
+            // 预扫描只统计合法的结果集；坏语句留给执行循环报错，
+            // 这样错误路径仍然能带上「文件可能不完整」。
+            if let Ok(stmt) = conn.prepare(stmt_sql) {
+                if stmt.column_count() > 0 {
+                    result_sets += 1;
+                }
+            }
+        }
+        if result_sets > 1 {
+            return Err(CliError::Usage(
+                "-output 只支持单个结果集；本次 SQL 返回多个结果集".into(),
+            ));
+        }
+    }
+
     // 输出目标：`-output` 给了就写文件，否则写 stdout。
     // `File::create` 会截断，即「已存在的文件直接覆盖」（sev-03 决定）。
     let format = match &args.output {
@@ -805,21 +888,23 @@ fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
     };
 
     let mut file: Option<BufWriter<File>> = match &args.output {
-        Some(p) => Some(BufWriter::new(File::create(p).map_err(|e| {
+        Some(p) => Some(BufWriter::new(create_output_file(p).map_err(|e| {
             CliError::Io(format!("无法写入 {}: {}", p.display(), e))
         })?)),
         None => None,
     };
 
     let mut total_rows = 0u64;
+    let mut wrote_result_set = false;
 
     for (i, stmt_sql) in statements.iter().enumerate() {
         let mut stmt = conn.prepare(stmt_sql).map_err(|e| {
             CliError::Sql(format!(
-                "第 {} 条语句失败: {}\n  SQL: {}",
+                "第 {} 条语句失败: {}\n  SQL: {}{}",
                 i + 1,
                 e,
-                preview(stmt_sql)
+                preview(stmt_sql),
+                incomplete_output_note(args)
             ))
         })?;
 
@@ -828,10 +913,11 @@ fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
             // 静默什么都不说会让用户分不清「零行受影响」和「根本没执行」。
             let changes = stmt.execute(()).map_err(|e| {
                 CliError::Sql(format!(
-                    "第 {} 条语句执行失败: {}\n  SQL: {}",
+                    "第 {} 条语句执行失败: {}\n  SQL: {}{}",
                     i + 1,
                     e,
-                    preview(stmt_sql)
+                    preview(stmt_sql),
+                    incomplete_output_note(args)
                 ))
             })?;
             eprintln!("第 {} 条语句：受影响 {} 行", i + 1, changes);
@@ -854,9 +940,21 @@ fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
             }
         };
         total_rows += written;
+        wrote_result_set = true;
     }
 
     if let Some(w) = file.as_mut() {
+        if format == Format::Json && !wrote_result_set {
+            // sev-03：「无返回列的语句：`-output` 文件写空结果
+            //（CSV 空 / JSON `[]`）」。CSV 空文件是合法的空结果；
+            // JSON 空文件不是合法 JSON，必须写 []。
+            w.write_all(b"[]\n").map_err(|e| {
+                CliError::Io(format!(
+                    "写入 {} 失败（**文件可能不完整**）: {e}",
+                    output_path(args)
+                ))
+            })?;
+        }
         w.flush().map_err(|e| {
             CliError::Io(format!(
                 "写入 {} 失败（**文件可能不完整**）: {e}",
@@ -866,10 +964,9 @@ fn action_query(conn: &Connection, args: &Args) -> Result<(), CliError> {
     }
 
     if args.debug {
-        // **这里没有 DEK 指纹，是有意的。** 同 `action_create`：指纹只在
-        // `action_check` 提供，因为只有它直接读头部、手里握着 DEK。
-        // 本函数的 DEK 在 `Vault::open` 内部解出后即被丢弃，不向外暴露。
-        // 用户已明确决定不扩这个功能。
+        // **这里没有 DEK 指纹，是有意的。** 旧 `check` 已删除；新架构
+        // 刻意不暴露 DB_KEY，`UnlockedVault` 没有公开访问器。
+        // 本函数的 DEK 在 `Vault::open` 内部解出后即被丢弃。
         eprintln!(
             "[debug] 语句 {} 条，输出 {} 行，格式 {}",
             statements.len(),
@@ -889,6 +986,32 @@ fn output_path(args: &Args) -> String {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_default()
+}
+
+/// 已创建 `-output` 文件后，任何失败都要点明文件可能不完整。
+fn incomplete_output_note(args: &Args) -> String {
+    args.output.as_ref().map_or_else(String::new, |path| {
+        format!("\n**{} 可能不完整**", path.display())
+    })
+}
+
+/// 创建 `-output` 文件，并确保它是 0600。
+fn create_output_file(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // 已存在的文件不会因为 mode 改变权限，显式收紧一次。
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -943,8 +1066,10 @@ fn execute_sql(conn: &Connection, sql: &str) -> Result<(), CliError> {
 /// 「不处理字符串字面量与注释中的分号」，于是
 /// `INSERT INTO t VALUES('a;b')` 会被切成两条。
 ///
-/// 这**不是**完整的 SQL 解析器：它不做词法分析，只跟踪四种定界状态
-/// （单引号串、双引号标识符、`--` 行注释、`/* */` 块注释）。
+/// 这**不是**完整的 SQL 解析器：它不做完整词法分析，只跟踪四种定界状态
+/// （单引号串、双引号标识符、`--` 行注释、`/* */` 块注释），并额外跟踪
+/// `CREATE TRIGGER` 的 `BEGIN…END` 体（含 `CASE…END`），使触发器体内的
+/// 分号不被误当成语句边界。
 /// 已知的不足：块注释不嵌套（SQLite 本身也不嵌套）；`[]` 括号标识符
 /// 里的分号不处理（SQLite 允许 `[]` 标识符，但里面放分号极罕见）。
 fn split_statements(sql: &str) -> Vec<&str> {
@@ -957,6 +1082,14 @@ fn split_statements(sql: &str) -> Vec<&str> {
     let mut in_double = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+
+    // CREATE TRIGGER 的 BEGIN…END 内部可以出现分号；只有触发器体结束后的
+    // 分号才是语句边界。CASE…END 需要单独计数，否则 CASE 的 END 会被
+    // 误当成触发器体的结束。
+    let mut saw_create = false;
+    let mut in_trigger = false;
+    let mut trigger_body_depth = 0usize;
+    let mut case_depth = 0usize;
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -1017,13 +1150,40 @@ fn split_statements(sql: &str) -> Vec<&str> {
                 continue;
             }
             b';' => {
-                // 切片边界都落在 ASCII 上（`;` 是 ASCII，`start` 要么是 0
-                // 要么是某个 `;` 之后），所以按字节切一定是字符边界。
-                let piece = sql[start..i].trim();
-                if !piece.is_empty() {
-                    out.push(piece);
+                if trigger_body_depth == 0 {
+                    // 切片边界都落在 ASCII 上（`;` 是 ASCII，`start` 要么是 0
+                    // 要么是某个 `;` 之后），所以按字节切一定是字符边界。
+                    let piece = sql[start..i].trim();
+                    if !piece.is_empty() {
+                        out.push(piece);
+                    }
+                    start = i + 1;
+                    saw_create = false;
+                    in_trigger = false;
+                    case_depth = 0;
                 }
-                start = i + 1;
+            }
+            _ if c.is_ascii_alphabetic() || c == b'_' => {
+                let word_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = sql[word_start..i].to_ascii_uppercase();
+                match word.as_str() {
+                    "CREATE" => saw_create = true,
+                    "TRIGGER" if saw_create => in_trigger = true,
+                    "BEGIN" if in_trigger => trigger_body_depth += 1,
+                    "CASE" if trigger_body_depth > 0 => case_depth += 1,
+                    "END" if case_depth > 0 => case_depth -= 1,
+                    "END" if trigger_body_depth > 0 => {
+                        trigger_body_depth -= 1;
+                        if trigger_body_depth == 0 {
+                            in_trigger = false;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
             }
             _ => {}
         }
