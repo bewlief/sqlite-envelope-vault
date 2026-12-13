@@ -77,8 +77,16 @@ rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"]
 # 系统钥匙串（仅 keychain feature 下编译）
 keyring = { version = "3.6", optional = true }
 
-# SQLite 虚拟文件系统抽象
-sqlite-vfs = "0.2"
+# 2026-12-13：`sqlite-vfs = "0.2"` 已移除。
+#
+# 它是自定义 VFS 的抽象层，唯一的用户是 `src/vfs.rs`，而那个文件随旧架构
+# 一起删除了。留着它的代价不只是多一个依赖：
+#
+# - 供应链面平白多一个 crate，而**没有任何代码路径**会走到它；
+# - 它通过传递依赖参与决定 `libc` 的版本（见下方 libc 的说明），
+#   删掉之后那条约束只剩 rusqlite 一个来源。
+#
+# 数据库加密现在由 SQLCipher 承担，不再需要 Rust 侧的 VFS 抽象。
 
 # 密码学组件
 argon2 = "0.5"
@@ -156,7 +164,8 @@ keyring = { version = "3.6", optional = true, features = ["apple-native"] }
 # 而这类错误在单元测试里完全不可见。
 #
 # 维护状态与安全影响：libc 是 Rust 生态的标准 FFI 绑定 crate，已在
-# Cargo.lock 里以 0.2.191 存在（rusqlite/sqlite-vfs 的传递依赖），
+# Cargo.lock 里以 0.2.191 存在（rusqlite 的传递依赖；原先还有 sqlite-vfs，
+# 它已于 2026-12-13 移除），
 # 因此改成直接依赖**不新增下载、不新增编译时间、不抬升任何版本**。
 # 它自身无 unsafe 关键路径；本 crate 唯一的 unsafe 是 keys_store.rs 里
 # 那一处 fcntl 调用，安全不变量写在调用点旁边。

@@ -1,8 +1,37 @@
 # ADR-0001：`journal_mode` 保持 `MEMORY`
 
-- 状态：**已接受**（2026-12-08）
-- 影响：`src/vault.rs` 的 `apply_security_pragmas`
-- 相关：`design.md`、`VERIFICATION.md`、`tests/security_probe.rs`
+- 状态：**不再适用**（2026-12-13；原状态「已接受」2026-12-08）
+- 影响：~~`src/vault.rs` 的 `apply_security_pragmas`~~（随旧架构删除）
+- 相关：`tests/sqlcipher_sidecar_leak.rs`、`docs/phase6-debts.md`
+
+## 为什么是「不再适用」而不是「被推翻」（2026-12-13）
+
+本 ADR 的**前提**是：`src/vfs.rs` 明确不加密非主库文件（`OpenKind != MainDb`
+直接返回明文句柄），所以「磁盘上不留明文」完全依赖 `apply_security_pragmas`
+把 `journal_mode` 与 `temp_store` 设为 `MEMORY`，让这类文件根本不产生。
+
+那个前提整体消失了，两件事同时发生：
+
+1. `src/vfs.rs` 与 `apply_security_pragmas` 随旧架构删除；
+2. 新架构的 `src/db.rs` **一个安全 pragma 都不设** —— 它只发
+   `PRAGMA key = "x'<64 hex>'"`。
+
+取而代之的是 **SQLCipher 覆盖运行时伴生文件**，这一点已实测而非推断：
+`tests/sqlcipher_sidecar_leak.rs`（6 条）逐项验证了 WAL、未提交事务的 WAL、
+`journal_mode=DELETE` 下的回滚日志、伴生文件权限、`temp_store=FILE`，
+以及「用普通 sqlite3 ATTACH 打开」这条路径，**全部干净**。
+`design.md` §8 原先担心的伴生文件泄露被实测否证。
+
+所以本 ADR 要决策的那个取舍（「靠 pragma 让文件不产生」vs「让文件产生但加密」）
+在新架构里不存在 —— 答案是后者，由 SQLCipher 保证。
+
+**本 ADR 保留不删**：它记录的是旧架构下实测到的真实代价
+（`journal_mode=DELETE` 以 `0644` 落一份明文回滚日志；`temp_store=FILE`
+落一个约 20MB 的明文临时库；`secure_delete=ON` 挡不住回滚日志泄露）。
+那些数字是旧架构的账。`docs/wayfinder/` 下五处引用它的是历史规划记录，
+引用的也是那些测量值，仍然有效。
+
+未移植到新架构的两条性质记在 `docs/phase6-debts.md`，属阶段 6。
 
 ## 背景
 

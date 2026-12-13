@@ -1,8 +1,20 @@
 //! 硬件安全提供商抽象。
 //!
-//! 通过 [`HardwareProvider`] trait 把 Slot 2 的密钥存储与具体芯片/钥匙串实现解耦，
-//! 使上层 [`crate::vault_legacy`] 不依赖任何平台 API，并让 [`MockHardwareProvider`]
-//! 能够支撑单元测试与故障注入。
+//! 通过 [`HardwareProvider`] trait 把密钥存储与具体芯片/钥匙串实现解耦，
+//! 让上层不依赖任何平台 API，并让 [`MockHardwareProvider`] 能够支撑
+//! 单元测试与故障注入。
+//!
+//! # 2026-12-13：目前没有金库路径会用到这里
+//!
+//! 密钥文件 v1 的槽布局是
+//! `slot_id | version | reserved u16 | salt | nonce | wrapped` ——
+//! **既没有 provider 也没有 key_id 字段**，而 `reserved u16` 在格式规范里
+//! 写明是「= 0，仅为把后续字段推到 4 的倍数」。所以硬件解锁在 v1 格式里
+//! 无处安放，要么改格式，要么放弃。详见 `docs/phase6-debts.md`。
+//!
+//! 这里的实现本身**没有过时**：它们是通用的钥匙串访问，
+//! 已在 2026-12-12 与旧的 `envelope` 模块解耦。缺的是格式里的位置，
+//! 不是这些代码。
 //!
 //! # 平台支持
 //!

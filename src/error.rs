@@ -1,106 +1,67 @@
-//! 强类型错误枚举，涵盖 I/O、SQLite、VFS、密码学与硬件安全错误。
+//! 救灾码与硬件提供商的错误类型。
 //!
 //! 错误消息不得包含口令、DEK、KEK 或恢复码等敏感载荷，仅携带定位所需的上下文。
+//!
+//! # 2026-12-13：这个枚举被砍掉了大半
+//!
+//! 旧架构下 `error::VaultError` 是**全库统一**的错误类型，19 个变体覆盖
+//! I/O、SQLite、VFS 注册、4KB 信封头部、代块校验和、数据区摧毁、硬件槽……
+//! 随着 `envelope.rs` / `vfs.rs` / `vault_legacy.rs` 删除，其中大部分变体
+//! **已经没有任何代码会构造它们**：
+//!
+//! | 删除的变体 | 曾经属于 |
+//! |---|---|
+//! | `VfsRegister` / `KeyNotRegistered` | `vfs.rs` 的自定义 VFS 与全局 DEK 表 |
+//! | `InvalidMagic` / `UnsupportedVersion` / `SlotInactive` | `envelope.rs` 的 4KB 头部 |
+//! | `NoValidHeaderBlock` / `HeaderChecksumMismatch` / `HeaderGenerationExhausted` | A/B 双代块 |
+//! | `DataRegionDestroyed` | 「数据区 0 页」判据，随头部一起消失 |
+//! | `DatabaseNotFound` / `AlreadyExists` / `AuthenticationFailed` / `KdfError` | `vault_legacy.rs` |
+//! | `WeakPassword` | 已迁到 [`crate::vault::VaultError`]，按字符计 |
+//! | `HardwareProviderMismatch` | 硬件槽绑定，新格式的槽布局放不下 provider |
+//!
+//! 留着不构造的变体不是无害的：`match` 的穷尽性检查会逼调用方为**永远不会发生**
+//! 的情况写分支，而那些分支看起来像在处理真实故障。
+//!
+//! # 为什么还有两个 VaultError
+//!
+//! [`crate::vault::VaultError`] 是金库生命周期的错误，也是**根路径上导出的那个**。
+//! 本模块这个是救灾码校验与硬件提供商的错误 —— 两件与金库状态机无关的事。
+//! 合并它们会让「口令强度不足」和「硬件密钥找不到」共用一个类型，
+//! 调用方就得靠字符串区分。
+//!
+//! 所以根路径导出 `vault::VaultError`，本模块的要写全路径：
+//! `sqlite_envelope_vault::error::VaultError`。
 
 use std::fmt;
 
-/// 金库操作的统一错误类型。
+/// 救灾码校验与硬件提供商操作的错误类型。
 #[derive(Debug)]
 pub enum VaultError {
+    /// 文件系统层面的失败。
     Io(std::io::Error),
+    /// SQLite 层面的失败。
     Sqlite(rusqlite::Error),
-    VfsRegister(String),
-    InvalidMagic,
-    UnsupportedVersion(u8),
-    SlotInactive(&'static str),
-    AuthenticationFailed,
-    KdfError(String),
-    DatabaseNotFound,
-    AlreadyExists,
-    KeyNotRegistered,
+    /// 硬件安全模块返回的错误。
     HardwareError(String),
+    /// 硬件安全存储里找不到对应的密钥。
     HardwareKeyNotFound,
-    HardwareProviderMismatch {
-        expected: u8,
-        actual: u8,
-    },
+    /// 救灾码不合法。只携带**原因描述**，绝不携带救灾码本身。
     InvalidRecoveryKey(String),
-    /// 4KB 头区的两个代块都无法通过校验：魔数/版本不符，或校验和失配。
-    NoValidHeaderBlock,
-    /// 单个代块的校验和与其内容不符，通常意味着一次未完成的就地写入。
-    HeaderChecksumMismatch,
-    /// 代块 generation 已触及 u32 上限，无法再安全递增。
-    HeaderGenerationExhausted,
-    /// 新建口令强度不足。只携带**计数**，绝不携带口令本身。
-    WeakPassword {
-        provided: usize,
-        minimum: usize,
-    },
-    /// 信封头有效，但数据区为空 —— 数据区已被摧毁或截断。
-    ///
-    /// 建库时会强制落地第 1 页，所以合法金库必然至少有 1 个数据页；
-    /// 0 页因此是确定的摧毁信号，不是歧义状态。
-    DataRegionDestroyed {
-        file_len: u64,
-    },
 }
 
-/// 库内统一的 Result 别名。
+/// 本模块的 Result 别名。
 pub type Result<T> = std::result::Result<T, VaultError>;
 
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "I/O error: {}", e),
-            Self::Sqlite(e) => write!(f, "SQLite error: {}", e),
-            Self::VfsRegister(msg) => write!(f, "VFS registration error: {}", msg),
-            Self::InvalidMagic => write!(f, "Invalid envelope header magic bytes"),
-            Self::UnsupportedVersion(v) => write!(f, "Unsupported vault format version: {}", v),
-            Self::NoValidHeaderBlock => write!(
-                f,
-                "Neither header generation block passed validation (magic, version or checksum)"
-            ),
-            Self::HeaderChecksumMismatch => write!(
-                f,
-                "Header generation block checksum mismatch: the block was not fully written"
-            ),
-            Self::HeaderGenerationExhausted => {
-                write!(f, "Header generation counter exhausted (u32 overflow)")
-            }
-            Self::SlotInactive(slot) => write!(f, "Key slot is inactive: {}", slot),
-            Self::AuthenticationFailed => {
-                write!(
-                    f,
-                    "Authentication failed: invalid password/key or corrupted data"
-                )
-            }
-            Self::KdfError(msg) => write!(f, "Key derivation error: {}", msg),
-            Self::DatabaseNotFound => write!(f, "Database file does not exist"),
-            Self::AlreadyExists => write!(f, "Database file already exists"),
-            Self::KeyNotRegistered => write!(f, "DEK not registered for this database path"),
-            Self::HardwareError(msg) => write!(f, "Hardware security module error: {}", msg),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
+            Self::HardwareError(msg) => write!(f, "Hardware security module error: {msg}"),
             Self::HardwareKeyNotFound => {
                 write!(f, "Key not found in hardware security storage")
             }
-            Self::HardwareProviderMismatch { expected, actual } => write!(
-                f,
-                "Hardware provider mismatch: vault requires provider {}, but got {}",
-                expected, actual
-            ),
-            Self::InvalidRecoveryKey(msg) => write!(f, "Invalid recovery key: {}", msg),
-            Self::WeakPassword { provided, minimum } => write!(
-                f,
-                "Password too weak for a new vault: {} characters, minimum {}",
-                provided, minimum
-            ),
-            Self::DataRegionDestroyed { file_len } => write!(
-                f,
-                "Envelope header is valid but the data region is empty (file is {} bytes): \
-                 the data region was destroyed or truncated. A newly created vault always \
-                 materialises at least one page, so this is not an unused vault. \
-                 Stop writing and restore from backup.",
-                file_len
-            ),
+            Self::InvalidRecoveryKey(msg) => write!(f, "Invalid recovery key: {msg}"),
         }
     }
 }
@@ -110,7 +71,9 @@ impl std::error::Error for VaultError {
         match self {
             Self::Io(e) => Some(e),
             Self::Sqlite(e) => Some(e),
-            _ => None,
+            Self::HardwareError(_) | Self::HardwareKeyNotFound | Self::InvalidRecoveryKey(_) => {
+                None
+            }
         }
     }
 }
