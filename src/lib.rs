@@ -19,6 +19,9 @@ pub mod envelope;
 pub mod error;
 #[path = "hardware/mod.rs"]
 pub mod hardware;
+// 单实例锁（design.md §9）。**刻意不是 pub**：它是 Vault 生命周期的实现细节，
+// 公开它只会让人绕过 Vault 的加锁顺序自己去拿一把锁。
+mod instance_lock;
 pub mod keys_file;
 pub mod keys_store;
 pub mod recovery;

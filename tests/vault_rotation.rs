@@ -219,10 +219,18 @@ fn change_password_keeps_both_slots_and_leaves_no_stray_files() {
         "轮换后仍应是密码槽 + 恢复槽两个，实际 {} 个",
         file.slots.len()
     );
+    // §5.2 禁的是「包含旧凭据槽的有效密钥文件」。锁文件是**零字节**的，
+    // 不属那一类（tests/vault_instance_lock.rs 从结果侧钉住了这一点），
+    // 所以允许它出现 —— 但**只允许它**：任何 .bak、临时文件或其他副本
+    // 都算违反。断言因此是收紧而不是放松。
     assert_eq!(
         list_names(&dir),
-        vec!["vault.db".to_string(), "vault.keys".to_string()],
-        "§5.2：轮换后目录里不得留下任何副本或临时文件"
+        vec![
+            "vault.db".to_string(),
+            "vault.db.lock".to_string(),
+            "vault.keys".to_string(),
+        ],
+        "§5.2：轮换后目录里除主库、密钥文件与空锁文件外不得有任何副本或临时文件"
     );
 }
 

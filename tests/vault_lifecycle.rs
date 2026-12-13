@@ -154,20 +154,28 @@ fn create_refuses_to_overwrite_an_existing_vault() {
 fn create_cleans_up_the_keys_file_when_the_database_cannot_be_created() {
     let dir = TempDir::create("create-order");
 
-    // 要测的落点是「密钥文件已写入、数据库建不起来」。让 vault.db 的**父路径**
-    // 是个普通文件，就能同时满足两个条件：
+    // 要测的落点是「密钥文件已写入、数据库建不起来」。需要同时绕过两道前置：
     //
-    //   db_path.exists() == false —— stat 穿过一个文件会失败，所以 create 的
-    //                                §9.2 前置检查放行；
-    //   VaultDb::create 必然失败  —— ENOTDIR。
+    //   - §9 的实例锁：锁文件是 `<db>.lock`，建在 dir 下，可创建；
+    //   - §9.2 的「文件不存在」：db_path 是个**断链符号链接** ——
+    //     exists() 会跟随符号链接，断链返回 false。
     //
-    // 反过来，把 vault.db 直接占成目录是**测不到东西的**：exists() 为真，
-    // create 在前置检查就返回 AlreadyExists，密钥文件根本没写过，
-    // 「失败后不留孤儿」这条断言会空过。
-    fs::write(dir.join("blocker"), b"not a directory").expect("占位文件应能创建");
-    let vault = Vault::new(dir.join("blocker/vault.db"), dir.join("vault.keys"));
+    // 于是 create 一路走到 VaultDb::create 才失败（ENOENT），
+    // 那才是 §9.3 要测的落点。
+    //
+    // 两种看起来更直观的占位法都**测不到东西**：
+    //   - 把 vault.db 占成目录 → exists() 为真，create 在前置检查就返回
+    //     AlreadyExists，密钥文件根本没写过；
+    //   - 把 vault.db 的父路径占成普通文件 → 锁文件也建不出来，
+    //     create 在取锁那步就失败，同样没写过密钥文件。
+    // 两种情况下「失败后不留孤儿」这条断言都会空过。
+    std::os::unix::fs::symlink(
+        "/nonexistent-directory-for-sev-test/vault.db",
+        dir.join("vault.db"),
+    )
+    .expect("应能建符号链接");
 
-    let result = vault.create(PASSWORD, RECOVERY);
+    let result = vault_in(&dir).create(PASSWORD, RECOVERY);
 
     assert!(result.is_err(), "数据库建不起来时 create 必须失败");
     assert!(

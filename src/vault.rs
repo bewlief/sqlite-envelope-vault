@@ -40,7 +40,6 @@
 //! # 不在本层的事
 //!
 //! - `change_password` / `reset_recovery`（§7.1）属阶段 4c；
-//! - 单实例锁（§9）属阶段 4d；
 //! - 硬件槽解锁：格式的槽布局里没有 provider / key_id 字段
 //!   （`slot_id | version | reserved u16 | salt | nonce | wrapped`），
 //!   所以本层只处理密码槽与恢复槽。
@@ -53,6 +52,7 @@ use rusqlite::Connection;
 use zeroize::Zeroizing;
 
 use crate::db::{DbError, VaultDb, VaultIdentity, DB_FORMAT_VERSION};
+use crate::instance_lock::InstanceLock;
 use crate::keys_file::{
     self, KdfParams, KeySlot, KeysFile, DB_KEY_LEN, KEK_LEN, MAC_LEN, NONCE_LEN, SALT_LEN,
     SLOT_ID_PASSWORD, SLOT_ID_RECOVERY, SLOT_VERSION_1, WRAPPED_LEN,
@@ -84,6 +84,10 @@ pub struct UnlockedVault {
     db: VaultDb,
     db_key: Zeroizing<[u8; DB_KEY_LEN]>,
     vault_uuid: [u8; 16],
+    /// §9 的单实例锁。**声明在最后**，于是 drop 顺序是「先关连接、
+    /// 再清钥匙、最后放锁」—— 反过来会出现「锁已放但连接还开着」的窗口，
+    /// 另一个实例能趁这个窗口打开同一个金库。
+    instance_lock: InstanceLock,
 }
 
 impl std::fmt::Debug for UnlockedVault {
@@ -138,6 +142,15 @@ pub enum VaultError {
     /// `+=` 溢出会静默回绕，而 generation 的语义是单调递增，
     /// 回绕到 0 会让「代数」这个诊断字段失去意义。
     GenerationExhausted,
+    /// 该 Vault 已被另一个实例打开（§9 的单实例约束）。
+    ///
+    /// §9 要的是「明确不支持多进程」，不是「排队」，所以这里**立即失败**
+    /// 而不等待。
+    InstanceLocked,
+    /// 文件系统层面的失败：锁文件打不开、目录不可写等。
+    ///
+    /// `io::Error` 只含路径与系统错误码，不含秘密。
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for VaultError {
@@ -153,6 +166,8 @@ impl std::fmt::Display for VaultError {
             Self::NotFound => write!(f, "Vault 密钥文件不存在"),
             Self::SlotMissing(slot_id) => write!(f, "密钥文件缺少凭据槽 {slot_id}"),
             Self::GenerationExhausted => write!(f, "密钥文件的 generation 已耗尽，无法再轮换"),
+            Self::InstanceLocked => write!(f, "该 Vault 已被另一个实例打开"),
+            Self::Io(e) => write!(f, "文件系统操作失败: {e}"),
         }
     }
 }
@@ -163,11 +178,13 @@ impl std::error::Error for VaultError {
             Self::Keys(e) => Some(e),
             Self::Db(e) => Some(e),
             Self::Format(e) => Some(e),
+            Self::Io(e) => Some(e),
             Self::AlreadyExists
             | Self::AuthenticationFailed
             | Self::NotFound
             | Self::SlotMissing(_)
-            | Self::GenerationExhausted => None,
+            | Self::GenerationExhausted
+            | Self::InstanceLocked => None,
         }
     }
 }
@@ -181,6 +198,12 @@ impl From<KeysStoreError> for VaultError {
 impl From<DbError> for VaultError {
     fn from(e: DbError) -> Self {
         Self::Db(e)
+    }
+}
+
+impl From<std::io::Error> for VaultError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
@@ -226,6 +249,10 @@ impl Vault {
     /// 数据库创建失败时会**删掉已写入的密钥文件**（§9.3 的要求），
     /// 不留「有钥无库」的孤儿。
     pub fn create(&self, password: &str, recovery: &str) -> Result<UnlockedVault, VaultError> {
+        // §9：打开数据库前取单实例锁。**先于一切文件系统写入** ——
+        // 两个进程同时 create 时，锁保证只有一个能走到写文件那一步。
+        let instance_lock = InstanceLock::acquire(&self.db_path)?;
+
         // §9.2 前置条件。先查，避免覆盖一个已有金库。
         if self.db_path.exists() || self.keys_path.exists() {
             return Err(VaultError::AlreadyExists);
@@ -308,6 +335,7 @@ impl Vault {
             db,
             db_key,
             vault_uuid,
+            instance_lock,
         })
     }
 
@@ -327,6 +355,10 @@ impl Vault {
     /// - [`VaultError::AuthenticationFailed`]：没有槽能被这份凭据解开；
     /// - [`VaultError::Db`]：身份错配，或数据库打不开。
     pub fn unlock(&self, credential: &str) -> Result<UnlockedVault, VaultError> {
+        // §9：打开数据库前取单实例锁。放在读密钥文件之前，
+        // 这样「两个实例同时解锁」时只有一个能走到解包那一步。
+        let instance_lock = InstanceLock::acquire(&self.db_path)?;
+
         let bytes = match fs::read(&self.keys_path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VaultError::NotFound),
@@ -355,6 +387,7 @@ impl Vault {
             db,
             db_key,
             vault_uuid: file.vault_uuid,
+            instance_lock,
         })
     }
 }
@@ -464,6 +497,8 @@ impl UnlockedVault {
         // 这样「连接还开着但钥匙已没了」的窗口不存在。
         drop(self.db);
         drop(self.db_key);
+        // 锁最后放：先关连接再放锁，避免「锁已放但连接还开着」的窗口。
+        drop(self.instance_lock);
         self.vault
     }
 }
