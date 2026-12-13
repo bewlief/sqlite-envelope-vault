@@ -15,12 +15,25 @@
 //!
 //! | 测试 | 守的是什么 |
 //! |---|---|
-//! | `create_materializes_the_vault` | 建库成功且**数据区非空**（标记页修法的前提） |
+//! | `create_materializes_the_vault` | 建库成功且产出**两个文件** |
 //! | `create_refuses_to_overwrite` | 绝不静默覆盖已有数据 |
 //! | `create_rejects_weak_password` | 弱口令被拒且**不留半残文件** |
-//! | `check_passes_on_healthy_vault` | 健康库退出 0 |
-//! | `check_fails_on_garbage` | 垃圾文件退出非 0 |
-//! | `check_reports_destroyed_data_region` | 数据区被摧毁时**说出来**且退出非 0 |
+//!
+//! # 2026-12-13：三个 `check_*` 测试已移除
+//!
+//! `-action=check` 在新架构下不存在了，所以那三条测试连同它们的判据一起删掉。
+//! 它们守的属性没有丢，迁到了 `tests/sev_cli_show.rs`：
+//!
+//! | 旧测试 | 新归属 |
+//! |---|---|
+//! | `check_passes_on_healthy_vault` | `show_reports_identity_generation_and_slots` |
+//! | `check_reports_destroyed_data_region` | `show_refuses_a_truncated_vault` |
+//! | `check_fails_on_garbage` | 无需对应物 —— 见下 |
+//!
+//! `check_fails_on_garbage` 没有迁移对象，因为**它当时已经在空转**：
+//! `check` 变成未知 action 之后，任何输入都退出 1，那条断言
+//! 「垃圾文件必须被拒绝」不再区分垃圾与合法输入。
+//! 留着它只会让人以为垃圾文件有专门覆盖。
 //!
 //! # 未覆盖
 //!
@@ -44,6 +57,10 @@ fn temp_path(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!("sev-cli-{}-{}-{}.db", std::process::id(), tag, n));
     let _ = fs::remove_file(&p);
+    // 配套的密钥文件也要清。双文件布局下只清数据库会在 /tmp 里留下
+    // 孤儿密钥文件 —— 它们本身不含明文（槽里是 AEAD 包装的 DB_KEY），
+    // 但测试产物不该跨运行累积。
+    let _ = fs::remove_file(p.with_extension("keys"));
     p
 }
 
@@ -89,22 +106,32 @@ fn create_healthy_vault(tag: &str) -> PathBuf {
 
 // ---------------------------------------------------------------------------
 
-/// 建库成功，且**数据区非空**。
+/// 建库成功，且产出**两个文件**。
 ///
-/// 后半段守的是标记页修法：`Vault::create` 写 `application_id` 强制落地第 1 页，
-/// 所以合法金库必然 > 4096 字节。若这条回归，「数据区 0 页」就不再是
-/// 无歧义的摧毁信号，`check` 的判定与 `Vault::open` 的拒绝都会失去依据。
+/// 原先这条断言的是「文件 > 4096 字节」，守的是旧架构的标记页修法
+/// （`Vault::create` 写 `application_id` 强制落地第 1 页）。那个判据随
+/// 4KB 信封头部一起消失了：新架构没有头部，页大小由 SQLCipher 决定。
+///
+/// 换成「两个文件都在且都非空」，守的是双文件布局的前提 ——
+/// 缺任何一个金库都打不开，所以建库要么两个都成，要么两个都不留。
 #[test]
 fn create_materializes_the_vault() {
     let path = create_healthy_vault("materialize");
+    let keys = path.with_extension("keys");
 
-    let len = fs::metadata(&path).expect("读长度失败").len();
+    assert!(path.exists(), "数据库文件应存在");
+    assert!(keys.exists(), "密钥文件应存在: {}", keys.display());
     assert!(
-        len > 4096,
-        "建库后文件必须超过一个头部（标记页修法的前提）：实际 {len} 字节"
+        fs::metadata(&path).expect("读长度失败").len() > 0,
+        "数据库文件不应是空的"
+    );
+    assert!(
+        fs::metadata(&keys).expect("读长度失败").len() > 0,
+        "密钥文件不应是空的"
     );
 
     let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&keys);
 }
 
 /// 绝不静默覆盖已有数据。
@@ -152,89 +179,4 @@ fn create_rejects_weak_password() {
         !path.exists(),
         "拒绝后不得留下文件 —— 否则用户会看到一个打不开的库"
     );
-}
-
-/// 健康金库：`check` 退出 0。
-#[test]
-fn check_passes_on_healthy_vault() {
-    let path = create_healthy_vault("healthy");
-
-    let (code, stdout, _stderr) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-        ],
-        None,
-    );
-
-    assert_eq!(code, 0, "健康库的 check 应退出 0，stdout: {stdout}");
-    assert!(
-        stdout.contains("第 3 层"),
-        "check 应跑完三层，实际输出: {stdout}"
-    );
-
-    let _ = fs::remove_file(&path);
-}
-
-/// 垃圾文件：`check` 退出非 0，不得自信地报「通过」。
-#[test]
-fn check_fails_on_garbage() {
-    let path = temp_path("garbage");
-    fs::write(&path, b"this is definitely not an envelope vault").expect("写文件失败");
-
-    let (code, _stdout, _stderr) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-        ],
-        None,
-    );
-
-    assert_ne!(code, 0, "垃圾文件必须被拒绝");
-
-    let _ = fs::remove_file(&path);
-}
-
-/// 数据区被摧毁时，`check` 必须**明确说出来**且退出非 0。
-///
-/// 这条守的是票 08 的修法：建库会落地第 1 页，所以「数据区 0 页」是
-/// **确定**的摧毁信号。工具若在这里只给一句模棱两可的提示、或者退出 0，
-/// 用户和脚本就会带着「库大概还能用」的错觉继续写入。
-#[test]
-fn check_reports_destroyed_data_region() {
-    let path = create_healthy_vault("destroyed");
-
-    // 截断到恰好一个头部大小 —— 数据区全没。
-    let f = fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .expect("打开失败");
-    f.set_len(4096).expect("截断失败");
-    drop(f);
-
-    let (code, stdout, _stderr) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-        ],
-        None,
-    );
-
-    assert!(
-        stdout.contains("数据区"),
-        "check 必须报告数据区状态，实际输出: {stdout}"
-    );
-    assert!(
-        stdout.contains("摧毁") || stdout.contains("截断"),
-        "check 必须给出确定的摧毁判定而非歧义警告，实际输出: {stdout}"
-    );
-    assert_ne!(
-        code, 0,
-        "数据区被摧毁时 check 不应退出 0 —— 否则脚本会把故障当成功"
-    );
-
-    let _ = fs::remove_file(&path);
 }

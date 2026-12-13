@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use sqlite_envelope_vault::{RecoveryKey, Vault};
+use sqlite_envelope_vault::recovery::RecoveryKey;
+use sqlite_envelope_vault::vault::Vault;
 
 const PASSWORD: &str = "a-strong-enough-password";
 
@@ -74,12 +75,20 @@ fn run_sev(args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
 fn seed_vault(tag: &str, sql: &str) -> PathBuf {
     let path = temp_path(tag, "db");
     let recovery = RecoveryKey::generate_bip39_24_words();
-    let conn = Vault::create(&path, PASSWORD, &recovery)
+    // 新 Vault 要一对路径。`sev` 只收 `-db=`，密钥文件路径由它自己按
+    // 「同目录同 stem 换扩展名」推出 —— 这里跟着同一条规则，
+    // 否则播种出来的金库 CLI 根本找不到。
+    let vault = Vault::new(&path, path.with_extension("keys"));
+    let unlocked = vault
+        .create(PASSWORD, &recovery)
         .unwrap_or_else(|e| panic!("建库失败 {path:?}: {e}"));
-    conn.execute_batch(sql)
+    unlocked
+        .connection()
+        .execute_batch(sql)
         .unwrap_or_else(|e| panic!("播种失败 {path:?}: {e}\nSQL: {sql}"));
-    drop(conn);
-    let _ = Vault::forget(&path);
+    // lock() 消耗句柄：连接关闭、DB_KEY 清零。旧版这里调 Vault::forget
+    // 去清进程级的全局 DEK 表 —— 新架构没有那张表。
+    unlocked.lock();
     path
 }
 
@@ -117,19 +126,19 @@ fn assert_recognised_not_unknown(err: &str, context: &str) {
 ///
 /// 守的失效模式：flag 被接受但**静默忽略** → 脚本以为结果写盘成功了，实际没有。
 #[test]
-fn output_rejected_on_check_and_create() {
+fn output_rejected_on_show_and_create() {
     let path = seed_vault("output-reject", "CREATE TABLE t(id INTEGER);");
     let target = temp_path("output-reject", "csv");
 
-    for action in ["check", "create"] {
-        // create 的目标路径必须是空的，否则它会因「文件已存在」而失败，
+    for action in ["show", "create"] {
+        // create 的目标路径必须是**空的**，否则它会因「文件已存在」而失败，
         // 那就测不到 -output 这条契约了。
+        //
+        // 这里原先先建一个库再拿它当 create 目标，于是断言因为错误的理由通过：
+        // 退出非 0 是因为「已存在」，不是因为「不支持 -output」。
+        // 现在给一个不存在的路径，失败原因才真的是 -output。
         let db = if action == "create" {
-            let fresh = temp_path("output-reject-create", "db");
-            let recovery = RecoveryKey::generate_bip39_24_words();
-            Vault::create(&fresh, PASSWORD, &recovery).expect("建库失败");
-            let _ = Vault::forget(&fresh);
-            fresh
+            temp_path("output-reject-create", "db")
         } else {
             path.clone()
         };

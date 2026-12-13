@@ -3,12 +3,20 @@
 //! # 用法
 //!
 //! ```text
-//! sev -action=check  -db=aa.db [-password=<值>] [-reveal-keys] [--debug]
+//! sev -action=show   -db=aa.db -password=<值> [--debug]
 //! sev -action=create -db=aa.db -password=<值> [-sql=@schema.sql] [-recovery=<码>]
 //! sev -action=query  -db=aa.db -password=<值> -sql=<语句或@文件> [-output=r.csv]
 //! ```
 //!
 //! 单横线与双横线都收（`-action` 与 `--action` 等价）。
+//!
+//! # 一个金库是两个文件
+//!
+//! `-db=aa.db` 指向数据库文件；配套的密钥元数据在**同目录、同 stem、
+//! 扩展名换成 `.keys`** 的文件里（`aa.keys`）。这条规则由 [`keys_path_for`]
+//! 实现，调用方只给一个路径。
+//!
+//! 两个文件是一个逻辑整体：缺任何一个，金库都打不开。
 //!
 //! # 口令来源
 //!
@@ -28,11 +36,19 @@
 //!
 //! # 敏感信息的去向
 //!
-//! 完整 DEK **只**走 `-reveal-keys`，且走 **stderr**（走 stdout 会被
-//! `-output`/`> file` 混进数据文件）。`--debug` 只给 DEK 的**指纹**
-//! （SHA-256 前 8 字节）。口令的任何形式都不输出，只允许长度与来源。
-//! 救灾码只走 stdout 且只出现一次。详见
-//! [sev-02](../../docs/wayfinder/tickets/sev-02-disclosure-boundary.md)。
+//! **本工具在任何情况下都不输出密钥材料。** 旧版有一个 `-reveal-keys`
+//! 把完整 DEK 打到 stderr，`--debug` 在 `check` 下给 DEK 指纹；两者都已删除。
+//!
+//! 删除的理由不是「谨慎起见」，而是新架构下没有诚实的实现方式：
+//! `UnlockedVault` **刻意不**暴露 DB_KEY（它的 `Debug` 是手写的，只报路径与
+//! UUID，因为 derive 会把那 32 个字节打进日志）。要恢复 `-reveal-keys`
+//! 就得往库里加一个专门泄露密钥的公开访问器 —— 那等于把库的整个设计推翻。
+//!
+//! 于是 `show` 报的全是**身份与结构**：UUID、generation、槽数、KDF 参数、
+//! 两个文件的大小。这些字段在 `vault.keys` 里本就是明文（KDF 参数必须明文，
+//! 否则换参数后解不开），UUID 也不是秘密。
+//!
+//! 口令的任何形式都不输出，只允许长度与来源。救灾码只走 stdout 且只出现一次。
 //!
 //! # 退出码
 //!
@@ -57,13 +73,11 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use std::path::Path;
+
 use rusqlite::Connection;
-use sha2::{Digest, Sha256};
-// 这些常量定义在 envelope 模块中，crate 根只 re-export 了其中一部分。
-use sqlite_envelope_vault::envelope::{
-    Header, BLOCK_COUNT, BLOCK_SIZE, MAGIC, OFF_MAGIC, OFF_VERSION, PHYSICAL_PAGE_SIZE, VERSION,
-};
-use sqlite_envelope_vault::{Envelope, RecoveryKey, HEADER_SIZE};
+use sqlite_envelope_vault::recovery::RecoveryKey;
+use sqlite_envelope_vault::vault::{Vault, VaultError};
 
 use output::Format;
 
@@ -107,14 +121,15 @@ impl fmt::Display for CliError {
     }
 }
 
-impl From<sqlite_envelope_vault::VaultError> for CliError {
-    fn from(e: sqlite_envelope_vault::VaultError) -> Self {
+impl From<VaultError> for CliError {
+    fn from(e: VaultError) -> Self {
         // 认证类错误与其余错误分开，便于调用方区分"口令错"和"库坏了"。
-        use sqlite_envelope_vault::VaultError as V;
+        //
+        // `NotFound` 归到 `Io` 而不是 `Auth`：密钥文件不存在是**文件问题**，
+        // 不是凭据问题。双文件布局下这是最常见的失败模式（库还在、密钥没了），
+        // 退出码 3 才能让脚本去查文件系统而不是重试口令。
         match e {
-            V::AuthenticationFailed | V::InvalidRecoveryKey(_) | V::SlotInactive(_) => {
-                Self::Auth(e.to_string())
-            }
+            VaultError::AuthenticationFailed => Self::Auth(e.to_string()),
             other => Self::Io(other.to_string()),
         }
     }
@@ -134,15 +149,14 @@ struct Args {
     recovery: Option<RecoverySource>,
     sql: Option<SqlSource>,
     /// `-output=<路径>`。**只有 `query` 支持**（sev-01 决定 1）；
-    /// `check` 与 `create` 给了就报错，不是静默忽略。
+    /// `show` 与 `create` 给了就报错，不是静默忽略。
     output: Option<PathBuf>,
-    reveal_keys: bool,
     debug: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Check,
+    Show,
     Create,
     Query,
 }
@@ -230,10 +244,12 @@ fn usage_text() -> &'static str {
     // 注意：本文案**不得出现已删除 action 的名字**，否则等于继续教用户用它。
     // `tests/sev_cli_contract.rs` 的 `deleted_actions_are_rejected` 盯着这一点。
     "用法:\n  \
-     sev -action=check  -db=<db> -password=<值> [-reveal-keys] [--debug]\n  \
+     sev -action=show   -db=<db> -password=<值> [--debug]\n  \
      sev -action=create -db=<db> -password=<值> [-sql=@schema.sql] [-recovery=<码>]\n  \
      sev -action=query  -db=<db> -password=<值> -sql=<语句|@文件> [-output=<结果.csv|.json>]\n\n\
      单横线与双横线等价（-action 与 --action 均可）。\n\n\
+     一个金库是两个文件: -db=aa.db 是数据库，配套的密钥元数据在 aa.keys。\n      \
+     两个文件必须同时存在；缺任何一个，金库都打不开。\n\n\
      口令: 每个 action 都必须提供。-password=<值>（argv 可见，仅本地调试用）\n      \
            或 -password-stdin（从 stdin 读一行，推荐脚本使用）。\n      \
            **两者同时给出会报错** —— 静默选一个会让脚本以为走的是安全路径。\n\n\
@@ -241,15 +257,18 @@ fn usage_text() -> &'static str {
            @ 只在首字符生效。文件读不到时报文件错误，**不会**当成 SQL 语法错。\n      \
            支持分号分隔的多条语句；字符串字面量与注释里的分号不会切断语句。\n\n\
      -output: **只有 query 支持**。格式由扩展名决定，只认 .csv 与 .json（大小写不敏感）。\n      \
-             check 与 create 给了就报错，不会静默忽略。已存在的文件会被覆盖。\n      \
+             show 与 create 给了就报错，不会静默忽略。已存在的文件会被覆盖。\n      \
              -output 与 -db 同路径会报错 —— 否则查询结果会覆盖加密库。\n\n\
+     show: 解锁金库并报出身份与结构（UUID、generation、凭据槽、KDF 参数、\n      \
+           两个文件的大小）。**需要口令** —— 密钥文件的头部认证码要用 DB_KEY 验，\n      \
+           而没有 DB_KEY 就读不了它。旧版不需要口令的 -action=check 已删除。\n\n\
      create: 不给 -recovery 时自动生成 BIP-39 24 词救灾码并打印到 stdout，\n      \
              **仅显示一次**，请立即离线保存。口令须 ≥ 12 字符。\n      \
              文件已存在时拒绝覆盖。给了 -sql 时执行建库语句，\n      \
-             **任一条失败会删掉刚创建的文件**，不留一个没有 schema 的库。\n\n\
-     敏感信息: 完整 DEK 只走 -reveal-keys，且走 stderr；--debug 只给 DEK 指纹。\n      \
-               **指纹只在 -action=check 提供** —— 那是唯一直接读头部、手里握着 DEK 的 action。\n      \
-               create 与 query 的 --debug 给的是文件/语句层面的诊断，不含密钥材料。\n      \
+             **任一条失败会删掉刚创建的两个文件**，不留一个没有 schema 的库。\n\n\
+     敏感信息: **本工具在任何情况下都不输出密钥材料。** 旧版的 -reveal-keys\n      \
+               与 DEK 指纹都已删除 —— 新库刻意不对外暴露 DB_KEY。\n      \
+               show 报的全是身份与结构字段，它们在密钥文件里本就是明文。\n      \
                口令的任何形式都不输出（只允许长度与来源）。救灾码只走 stdout。\n\n\
      退出码: 0 成功（含 -help） / 1 用法错误 / 2 认证失败 / 3 文件问题 / 4 SQL 失败"
 }
@@ -261,7 +280,6 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut recovery: Option<RecoverySource> = None;
     let mut sql: Option<SqlSource> = None;
     let mut output: Option<PathBuf> = None;
-    let mut reveal_keys = false;
     let mut debug = false;
 
     // 互斥检测。同一类来源出现两次就报错，**不静默选一个**：
@@ -294,15 +312,27 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "action" => {
                 let v = value(i)?;
                 action = Some(match v.to_lowercase().as_str() {
-                    "check" => Action::Check,
+                    "show" => Action::Show,
                     "create" => Action::Create,
                     "query" => Action::Query,
+                    // `check` 单独给一条消息，不混进「未知 action」。
+                    //
+                    // 它是**改名**而不是删除：旧 check 的语义是「不解锁也能读
+                    // 元数据」，新架构下那件事不存在（密钥文件的头部认证码要用
+                    // DB_KEY 验）。留一个同名但行为不同的 action 只会误导，
+                    // 所以这里点名它并指向 show。
+                    "check" => {
+                        return Err("-action=check 已改名为 -action=show：新架构下读元数据\n\
+                             \x20\
+                             必须先解锁，所以 show 需要 -password。"
+                            .to_string())
+                    }
                     // 精确匹配、大小写不敏感（sev-01 决定 7）。
                     // 消息必须列出合法值，否则用户只能靠猜；
                     // 也绝不静默走某个默认分支。
                     other => {
                         return Err(format!(
-                            "未知 action: {}（合法值: check / create / query）",
+                            "未知 action: {}（合法值: show / create / query）",
                             other
                         ))
                     }
@@ -352,7 +382,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 });
             }
             "output" => output = Some(PathBuf::from(value(i)?)),
-            "reveal-keys" => reveal_keys = true,
+            // `-reveal-keys` **刻意没有分支**，于是它落到下面的 `未知选项`。
+            //
+            // 它输出完整 DEK，而新库刻意不对外暴露 DB_KEY（见文件头「敏感信息」）。
+            // 落到「未知选项」而不是静默忽略：忽略会让脚本以为拿到了密钥。
             "debug" => debug = true,
             other => return Err(format!("未知选项: -{}", other)),
         }
@@ -402,7 +435,6 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         recovery,
         sql,
         output,
-        reveal_keys,
         debug,
     })
 }
@@ -415,24 +447,36 @@ const RECOVERY_CONFLICT: &str =
 
 fn action_name(action: Action) -> &'static str {
     match action {
-        Action::Check => "check",
+        Action::Show => "show",
         Action::Create => "create",
         Action::Query => "query",
     }
 }
 
+/// 由数据库路径推出配套的密钥文件路径。
+///
+/// 设计文档 §2 的约定：`aa.db` 与 `aa.keys` 同目录、同 stem，只是扩展名不同。
+/// 与 `examples/demo.rs` 的 `keys_path_for` 是同一条规则 —— 两处各写一份是
+/// 已知的重复，等阶段 5 把备份/恢复做进库时一并收进 `Vault`，
+/// 那时 CLI 与库会用同一个来源。
+fn keys_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("keys")
+}
+
 fn run(args: &Args) -> Result<(), CliError> {
     match args.action {
-        // check 不需要打开数据库连接，直接读文件即可。
-        Action::Check => action_check(args),
+        Action::Show => action_show(args),
         Action::Create => action_create(args),
         Action::Query => {
             let password = read_password(&args.password)?;
-            let conn = sqlite_envelope_vault::Vault::open(&args.file, &password)?;
-            let result = action_query(&conn, args);
-            // 及时清掉进程内的 DEK，不等到进程退出。
-            let _ = sqlite_envelope_vault::Vault::forget(&args.file);
-            result
+            let vault = Vault::new(&args.file, keys_path_for(&args.file));
+            // `lock()` 消耗句柄：连接关闭、DB_KEY 由 Zeroizing 清零。
+            // 旧版在这里调 `Vault::forget` 去清进程级的全局 DEK 表 ——
+            // 新架构没有那张表，所以这一行不需要对应物。
+            let unlocked = vault.unlock(&password)?;
+            action_query(unlocked.connection(), args)?;
+            unlocked.lock();
+            Ok(())
         }
     }
 }
@@ -465,246 +509,140 @@ fn trim_newline(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// action=check
+// action=show
 // ---------------------------------------------------------------------------
 
-/// 分三层检查头部，逐层报告。
+/// 解锁金库并报出身份与结构。
 ///
-/// 第 1 层只看魔数与版本；第 2 层校验两个代数块的校验和；
-/// 第 3 层用口令真正解出 DEK。层数越深，能证明的事越多：
-/// 前两层只说明头部没被写坏，第 3 层才说明"这个口令确实能开这个库"。
-fn action_check(args: &Args) -> Result<(), CliError> {
-    // 只读头部 + 取文件长度，**不整文件读入**。
+/// # 为什么需要口令
+///
+/// 旧版 `check` 直接读 4KB 信封头部就能报出魔数、版本、槽位标志与 DEK 指纹，
+/// **全程不碰口令**。新架构做不到这件事，而且不是工程上的做不到：
+/// `vault.keys` 的尾部认证码是用 DB_KEY 派生的密钥签的，
+/// 没有 DB_KEY 就无法判断这个文件是不是真的 —— 而「文件在不在」和
+/// 「文件是不是真的」是两回事。所以读元数据的前提就是解锁。
+///
+/// 这换来一件旧版给不了的事：`show` 成功本身就证明了
+/// 「这个口令 + 这两个文件」是一套自洽的金库。
+///
+/// # 报什么、不报什么
+///
+/// 报的全是**身份与结构**：UUID、代数、凭据槽、KDF 参数、两个文件的大小。
+/// 这些在 `vault.keys` 里本就是明文（KDF 参数必须明文，否则换参数后解不开），
+/// UUID 也不是秘密。
+///
+/// **不报任何密钥材料。** 旧版的 `-reveal-keys` 与 DEK 指纹都已删除，
+/// 理由见文件头「敏感信息的去向」。
+fn action_show(args: &Args) -> Result<(), CliError> {
+    let password = read_password(&args.password)?;
+    let keys_path = keys_path_for(&args.file);
+
+    // 先查两个文件在不在，**在解锁之前**。
     //
-    // 本函数只需要前 4096 字节，外加总长度（`[数据区]` 那段要用）。
-    // 原先的 `fs::read` 会把整个文件拉进内存 —— 金库可以任意大，
-    // 大库上这就是分配失败 abort，是 03 票清点出的 43 个 panic 面里
-    // **唯一真能 panic 的一处**（P42）。改成只读头部后这个面直接消失，
-    // 比「加一个大小上限」更彻底：上限要拍一个数，而这里根本不需要读。
-    let file_len = fs::metadata(&args.file)
-        .map_err(|e| CliError::Io(format!("无法访问 {}: {}", args.file.display(), e)))?
-        .len();
-
-    let mut header: Vec<u8> = Vec::new();
-    let mut file = fs::File::open(&args.file)
-        .map_err(|e| CliError::Io(format!("无法打开 {}: {}", args.file.display(), e)))?;
-    let mut limited = std::io::Read::take(&mut file, HEADER_SIZE);
-    std::io::Read::read_to_end(&mut limited, &mut header)
-        .map_err(|e| CliError::Io(format!("无法读取 {}: {}", args.file.display(), e)))?;
-
-    if header.len() < HEADER_SIZE as usize {
-        return Err(CliError::Io(format!(
-            "文件仅 {} 字节，不足一个 {} 字节头部",
-            header.len(),
-            HEADER_SIZE
-        )));
+    // 双文件布局带来一种旧架构不存在的失败：数据库还在，密钥没了。
+    // 直接解锁的话只会得到「凭据无效或密钥文件无法验证」——
+    // 那句话会把用户引向「是不是口令错了」，而真正缺的是文件。
+    // 所以这里点名缺哪一个，退出码走文件问题（3）而不是认证失败（2）。
+    for (label, path) in [
+        ("数据库文件", args.file.as_path()),
+        ("密钥文件", &keys_path),
+    ] {
+        if !path.exists() {
+            return Err(CliError::Io(format!(
+                "{label}不存在: {} —— 一个金库需要这两个文件同时在场",
+                path.display()
+            )));
+        }
     }
 
-    println!("文件: {}", args.file.display());
-    // 用 metadata 的长度而非 header.len()：header 只装了前 4096 字节。
-    println!("总大小: {} 字节", file_len);
+    let vault = Vault::new(&args.file, &keys_path);
+    let unlocked = vault.unlock(&password)?;
 
-    // ---- 数据区状态 ----
-    // 头部有效 ≠ 数据还在。数据区被整体摧毁时文件会缩回恰好一个头部大小，
-    // 而 SQLite 把 0 数据页当成空库、在写入时**新建一套 schema** ——
-    // 于是「库打不开」变成了「库是空的」，且全程没有任何报错。
-    // 本工具必须把这件事说出来：否则第 3 层那句「口令确实能解出 DEK」
-    // 会被误读成「数据完好」。
-    //
-    // 这里**曾经**不能把 0 数据页判为错误 —— 那时 `--action=create` 之后文件
-    // 恰好 4096 字节，「刚建库还没写数据」与「数据区被摧毁」无法区分。
-    // 现在 `Vault::create` 会写 `application_id` 强制落地第 1 页，合法金库
-    // 必然 ≥ 1 数据页，所以 0 页是**确定**的摧毁信号，可以判死。
-    println!("\n[数据区]");
-    let data_bytes = (file_len as usize).saturating_sub(HEADER_SIZE as usize);
-    let page = PHYSICAL_PAGE_SIZE as usize;
-    let data_pages = data_bytes / page;
-    let trailing = data_bytes % page;
-    let data_region_destroyed = data_pages == 0;
-    println!("  数据区: {} 字节 = {} 个物理页", data_bytes, data_pages);
-    if trailing != 0 {
+    println!("金库: {}", args.file.display());
+    println!("  大小: {} 字节", file_len(&args.file)?);
+    println!("密钥文件: {}", keys_path.display());
+    println!("  大小: {} 字节", file_len(&keys_path)?);
+
+    println!("\n[身份]");
+    println!("  vault_uuid:       {}", hex(&unlocked.vault_uuid()));
+    // 格式与 schema 版本存在库内的 vault_identity 表里。查不到不算错误 ——
+    // 解锁已经成功，版本字段只是附加信息，不该让它决定退出码。
+    match read_versions(unlocked.connection())? {
+        Some((format_version, schema_version)) => {
+            println!("  format_version:   {format_version}");
+            println!("  schema_version:   {schema_version}");
+        }
+        None => {
+            println!("  format_version:   （库内身份表为空）");
+            println!("  schema_version:   （库内身份表为空）");
+        }
+    }
+
+    let file = unlocked.keys_file()?;
+
+    println!("\n[密钥文件]");
+    println!("  generation:       {}", file.generation);
+    println!("  凭据槽:           {} 个", file.slots.len());
+    for slot in &file.slots {
         println!(
-            "  ⚠ 尾部有 {} 字节不足一个物理页 —— 文件可能被截断过",
-            trailing
+            "    - {} (slot_id={})",
+            slot_name(slot.slot_id),
+            slot.slot_id
         );
     }
-    if data_pages == 0 {
-        // 建库时会写 `application_id` 强制 SQLite 落地第 1 页，所以合法金库
-        // 必然至少有 1 个数据页。0 页因此是**确定**的摧毁信号，不再是歧义状态。
-        println!("  ⚠ 数据区为空 —— **数据区已被摧毁或截断**。");
-        println!("    新建的金库必然至少有 1 个数据页（建库时写入 application_id");
-        println!("    强制落地第 1 页），所以 0 页不可能是「刚建库还没写数据」。");
-        println!("    请立即停止写入并恢复备份 —— 继续写入会让 SQLite");
-        println!("    新建一套空 schema，把「库打不开」伪装成「库是空的」。");
+
+    println!("\n[KDF]");
+    println!(
+        "  算法:             Argon2id (algorithm={})",
+        file.kdf.algorithm
+    );
+    println!("  内存:             {} KiB", file.kdf.memory_kib);
+    println!("  迭代:             {}", file.kdf.iterations);
+    println!("  并行道数:         {}", file.kdf.lanes);
+    println!("  输出长度:         {} 字节", file.kdf.out_len);
+
+    if args.debug {
+        // 只报文件与口令来源层面的诊断。**没有密钥材料** ——
+        // 旧版这里给 DEK 指纹，因为旧 check 手里握着 DEK；
+        // 新库不对外暴露 DB_KEY，所以这里也没有可给的。
+        eprintln!(
+            "[debug] 口令来源: {}，长度 {}\n\
+             [debug] 两个文件均已通过头部认证码验证（解锁成功即证明）",
+            password_source_name(&args.password),
+            password.chars().count(),
+        );
     }
 
-    // ---- 第 1 层：魔数与版本 ----
-    let magic = &header[OFF_MAGIC..OFF_MAGIC + 8];
-    let version = header[OFF_VERSION];
-    println!("\n[第 1 层] 标识");
-    println!(
-        "  魔数:   {} ({})",
-        String::from_utf8_lossy(magic),
-        hex(magic)
-    );
-    println!("  版本:   0x{:02X}", version);
+    unlocked.lock();
+    Ok(())
+}
 
-    let magic_ok = magic == MAGIC;
-    let version_ok = version == VERSION;
-    if !magic_ok || !version_ok {
-        println!("  结论:   失败 —— 魔数或版本不符，不是本工具支持的格式");
-        return Err(CliError::Io("头部标识不符".into()));
-    }
-    println!("  结论:   通过");
-
-    // ---- 第 2 层：两个代数块的校验和 ----
-    println!("\n[第 2 层] 代数块校验和");
-    let block_size = BLOCK_SIZE;
-    let block_count = BLOCK_COUNT;
-    let mut valid_blocks: Vec<(usize, u32)> = Vec::new();
-
-    for idx in 0..block_count {
-        let start = idx * block_size;
-        let end = start + block_size;
-        if end > header.len() {
-            println!("  块 {}: 越界（文件不足以容纳该块）", idx);
-            continue;
-        }
-
-        // 全零块是"从未写入过"，不是"写坏了"。A/B 双代设计下新建库必然有
-        // 一个全零块；若与校验失败混报为"字段损坏"，用户刚建完库就会看到
-        // 损坏字样。二者必须分开表述。
-        if header[start..end].iter().all(|&b| b == 0) {
-            println!("  块 {}: 未使用（全零，尚未写入过）", idx);
-            continue;
-        }
-
-        // 逐块独立校验。不能改用 resolve_block(&header[..end])：
-        // 它要求输入至少是一个完整头部（4096 字节），传前缀会直接失败；
-        // 而传完整头部时它返回的是活动块，与当前 idx 未必对应，
-        // 曾导致本工具把有效块与无效块报反。
-        match sqlite_envelope_vault::envelope::validate_block(&header[start..end]) {
-            Ok(gen) => {
-                println!("  块 {}: 有效，generation = {}", idx, gen);
-                valid_blocks.push((idx, gen));
-            }
-            Err(_) => println!("  块 {}: 无效（校验和不匹配或字段损坏）", idx),
-        }
-    }
-
-    if valid_blocks.is_empty() {
-        println!("  结论:   失败 —— 没有任何有效块，文件已不可读");
-        return Err(CliError::Io("无有效头部块".into()));
-    }
-
-    let active = *valid_blocks.iter().max_by_key(|(_, g)| *g).expect("非空");
-    println!("  活动块: {}（generation 最大且校验通过）", active.0);
-    println!("  结论:   通过");
-
-    // 标志位与槽位状态都问 `Header` 要，不再自己按偏移量索引字节。
-    //
-    // 原先这里手抄了一份偏移常量（`mod layout`），而同一文件上方又在从
-    // `envelope` import 别的常量 —— 布局知识一半共享一半手抄，两份之间没有
-    // 任何联系：改 `envelope.rs` 的槽位偏移，本工具会继续打印过时的值，
-    // **编译器不会报错**。现在偏移与槽位语义都只有一个来源。
-    let hdr = Header::resolve(&header)?;
-    let flags = hdr.flags();
-    println!("\n  标志位: 0b{:08b}", flags);
-    println!(
-        "    密码槽: {}",
-        on_off(flags & sqlite_envelope_vault::flags::PASS_ACTIVE != 0)
-    );
-    println!(
-        "    恢复槽: {}",
-        on_off(flags & sqlite_envelope_vault::flags::REC_ACTIVE != 0)
-    );
-    println!(
-        "    硬件槽: {}",
-        on_off(flags & sqlite_envelope_vault::flags::HW_ACTIVE != 0)
-    );
-
-    // 上面那三行读的是 FLAGS 字节，而 FLAGS **从不参与控制流**。
-    // 打开路径真正的门是各槽自己的启用状态。只报 FLAGS 会让本工具的输出
-    // 与真实行为不一致 —— 曾出现「三个槽全未启用」紧跟着「结论: 通过」
-    // 的自相矛盾输出。两组都报，并说明哪一组才是门。
-    println!("\n  各槽位实际启用状态（打开路径真正的门）:");
-    println!(
-        "    密码槽 (Slot 0): {}",
-        on_off(hdr.password_slot().is_active())
-    );
-    println!(
-        "    恢复槽 (Slot 1): {}",
-        on_off(hdr.recovery_slot().is_active())
-    );
-    println!(
-        "    硬件槽 (Slot 2): {}",
-        on_off(hdr.hardware_slot().is_active())
-    );
-
-    // ---- 第 3 层：用口令真正解出 DEK ----
-    println!("\n[第 3 层] 口令验证");
-    let password = read_password(&args.password)?;
-    match Envelope::unlock_with_password(&header, &password) {
-        Ok(dek) => {
-            println!("  结论:   通过 —— 该口令确实能解出本库的 DEK");
-
-            // 完整 DEK **只**走 `-reveal-keys`，且走 **stderr**。
-            //
-            // 走 stderr 而不是 stdout 的理由：stdout 是数据流，会被
-            // `sev ... > result.csv` 重定向。密钥材料混进数据文件是最难发现的
-            // 泄漏 —— 用户以为存的是查询结果。
-            // `tests/sev_cli_contract.rs` 的 `dek_goes_to_stderr_not_stdout` 盯着这条。
-            if args.reveal_keys {
-                eprintln!(
-                    "\n警告: -reveal-keys 正在输出密钥材料。它会进入终端回滚缓冲、\n\
-                     \x20     可能的 CI 日志与 shell 历史。**若把 stderr 重定向到文件，\n\
-                     \x20     密钥材料将明文落盘。** 请勿在生产环境使用。"
-                );
-                eprintln!("\n[密钥材料]");
-                // Zeroizing 实现 Deref<Target=[u8;32]>，需解一层才能拿到字节切片。
-                eprintln!("  DEK: {}", hex(&*dek));
-            }
-
-            // `--debug` 只给 DEK **指纹**，不给完整值（sev-02 决定 2）。
-            //
-            // 理由：诊断「改密后 DEK 有没有变」「两次派生是否一致」只需要指纹；
-            // 而完整 DEK 一旦进了 `--debug` 这个**人会随手开的 flag**，
-            // `sev --debug ... > debug.log` 就变成密钥落盘通道，
-            // `-reveal-keys` 这个显式命名的危险 flag 反而失去意义。
-            //
-            // 指纹不是秘密，所以这里不警告。
-            if args.debug {
-                eprintln!(
-                    "\n[debug] DEK 指纹（SHA-256 前 8 字节）: {}",
-                    dek_fingerprint(&*dek)
-                );
-            }
-
-            // 头部与口令都没问题，但数据区已经没了。
-            //
-            // 必须在这里转成非 0 退出码：否则本工具会一边打印「数据区已被摧毁」
-            // 一边退出 0，脚本会把故障当成功继续往下走。这一条是
-            // `tests/sev_cli.rs` 的 `check_reports_destroyed_data_region`
-            // 抓出来的真 bug，不是预防性改动。
-            if data_region_destroyed {
-                println!("\n结论:   失败 —— 数据区已被摧毁（详见上方 [数据区] 段）");
-                return Err(CliError::Io("数据区已被摧毁或截断".into()));
-            }
-            Ok(())
-        }
-        Err(e) => {
-            println!("  结论:   失败 —— {}", e);
-            Err(CliError::Auth(e.to_string()))
-        }
+/// 槽号的中文名。`slot_id` 的取值由密钥文件格式规范 §4 定义。
+fn slot_name(slot_id: u8) -> &'static str {
+    match slot_id {
+        1 => "密码槽",
+        2 => "恢复槽",
+        3 => "硬件槽",
+        _ => "未知槽",
     }
 }
 
-fn on_off(enabled: bool) -> &'static str {
-    if enabled {
-        "启用"
-    } else {
-        "未启用"
+/// 从库内 `vault_identity` 表读格式与 schema 版本。
+///
+/// 表为空时返回 `Ok(None)` 而不是错误：解锁已经成功，版本是附加信息。
+fn read_versions(conn: &Connection) -> Result<Option<(u32, u32)>, CliError> {
+    let mut stmt = conn.prepare("SELECT format_version, schema_version FROM vault_identity")?;
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
+        None => Ok(None),
     }
+}
+
+fn file_len(path: &Path) -> Result<u64, CliError> {
+    fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| CliError::Io(format!("无法访问 {}: {}", path.display(), e)))
 }
 
 // ---------------------------------------------------------------------------
@@ -717,12 +655,18 @@ fn on_off(enabled: bool) -> &'static str {
 /// 本次创建时可见一次**。因此未提供救灾码时，本工具生成一个并显著打印，
 /// 同时明确警告必须立即离线保存。
 fn action_create(args: &Args) -> Result<(), CliError> {
-    if args.file.exists() {
-        // Vault::create 本身也拒绝覆盖，这里提前给出更清楚的提示。
-        return Err(CliError::Io(format!(
-            "{} 已存在。本工具不会覆盖已有数据库，请先移除它。",
-            args.file.display()
-        )));
+    // 两个文件都要查。只查数据库会漏掉「库没了、密钥还在」这种状态 ——
+    // 那时 `Vault::create` 仍会拒绝（它两个都查），但错误来自库而不是这里，
+    // 文案就没法点名到底是哪一个挡路。
+    let keys_path = keys_path_for(&args.file);
+    for (label, path) in [("数据库", args.file.as_path()), ("密钥文件", &keys_path)] {
+        if path.exists() {
+            // Vault::create 本身也拒绝覆盖，这里提前给出更清楚的提示。
+            return Err(CliError::Io(format!(
+                "{label}已存在: {}。本工具不会覆盖已有金库，请先移除它。",
+                path.display()
+            )));
+        }
     }
 
     let password = read_password(&args.password)?;
@@ -738,56 +682,66 @@ fn action_create(args: &Args) -> Result<(), CliError> {
 
     // 外部提供的救灾码必须先自检。否则会在建库时就写进一个根本解不开的
     // 恢复槽，而这个问题要到将来真正需要救灾时才暴露。
+    //
+    // 退出码走**用法错误（1）**而不是认证失败（2）：这里失败的是
+    // 「用户给的值不合法」，不是「凭据打不开这个库」—— 后者此刻还没发生。
+    // 脚本据此区分「该重新问用户要一个码」和「该重试口令」。
     if !generated {
-        RecoveryKey::validate_bip39_24_words(&recovery).map_err(CliError::from)?;
+        RecoveryKey::validate_bip39_24_words(&recovery)
+            .map_err(|e| CliError::Usage(format!("救灾码不合法: {e}")))?;
     }
 
     // SQL 在**建库之前**就读出来。否则会出现「库建好了、SQL 文件却读不到」
     // 的半残状态；那种状态还得回滚，不如根本不进入。
     let ddl = read_sql_source(&args.sql)?;
 
-    let conn = sqlite_envelope_vault::Vault::create(&args.file, &password, &recovery)?;
+    let vault = Vault::new(&args.file, keys_path_for(&args.file));
+    let unlocked = vault.create(&password, &recovery)?;
 
     if let Some(sql) = &ddl {
-        if let Err(e) = execute_sql(&conn, sql) {
-            // 回滚：删掉刚创建的文件。
+        if let Err(e) = execute_sql(unlocked.connection(), sql) {
+            // 回滚：删掉刚创建的两个文件。
             //
             // 留一个没有 schema 的加密库会让用户误以为建库成功了，比直接报错更糟。
+            // 双文件布局下**两个都要删**：只删数据库会留下一个孤儿密钥文件，
+            // 而孤儿密钥文件里装着能解开 DB_KEY 的凭据槽（与 §5.2 同一类风险）。
             //
             // 这条回滚之所以安全，前提是上面第一个 if 已经拒绝覆盖已存在文件
             // （且 `tests/sev_cli.rs` 的 `create_refuses_to_overwrite` 盯着），
-            // 所以这里删掉的必然是本进程刚建的那个，碰不到用户数据。
+            // 所以这里删掉的必然是本进程刚建的那两个，碰不到用户数据。
             //
-            // 必须先 drop(conn) 再删文件：连接还持有句柄时删除在部分平台上会失败。
-            drop(conn);
-            let _ = sqlite_envelope_vault::Vault::forget(&args.file);
+            // 必须先 lock() 再删文件：连接还持有句柄时删除在部分平台上会失败。
+            unlocked.lock();
             let _ = fs::remove_file(&args.file);
+            let _ = fs::remove_file(vault.keys_path());
             return Err(e);
         }
     }
 
-    drop(conn);
-    let _ = sqlite_envelope_vault::Vault::forget(&args.file);
+    unlocked.lock();
 
     println!("已创建加密数据库: {}", args.file.display());
+    println!("密钥文件:         {}", vault.keys_path().display());
 
     if args.debug {
-        let len = fs::metadata(&args.file).map(|m| m.len()).unwrap_or(0);
+        let db_len = fs::metadata(&args.file).map(|m| m.len()).unwrap_or(0);
+        let keys_len = fs::metadata(vault.keys_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
         // 口令只报**长度与来源**，绝不报值或任何片段（sev-02 决定 5）。
         //
-        // **这里没有 DEK 指纹，是有意的。** `--debug` 的指纹只在 `check` 提供：
-        // `action_check` 自己读头部前 4096 字节并直接调
-        // `Envelope::unlock_with_password`，所以 DEK 就在手里。
-        // 而本函数走的是 `Vault::create`，DEK 在库内部生成、不返回。
-        // 要在这里给指纹就得把读头部的逻辑再抄一遍 —— 那是 `action_check`
-        // 已经踩过坑的地方（整文件读入曾导致分配失败 abort），不值得复制。
-        // 用户已明确决定**不扩这个功能**，所以限定写进 usage 与地图。
+        // **这里没有 DEK 指纹，是有意的**，而且新架构下不可能有：
+        // DB_KEY 在库内部生成，`UnlockedVault` 刻意不对外暴露它。
+        // 旧版这里也没有 —— 旧 `check` 才有指纹，因为它自己读头部、手里握着 DEK。
         eprintln!(
-            "[debug] 文件: {}（{} 字节）\n\
+            "[debug] 数据库: {}（{} 字节）\n\
+             [debug] 密钥文件: {}（{} 字节）\n\
              [debug] 口令来源: {}，长度 {}\n\
              [debug] 救灾码来源: {}",
             args.file.display(),
-            len,
+            db_len,
+            vault.keys_path().display(),
+            keys_len,
             password_source_name(&args.password),
             password.chars().count(),
             if generated {
@@ -1088,15 +1042,6 @@ fn password_source_name(source: &PasswordSource) -> &'static str {
         PasswordSource::Arg(_) => "argv（-password=）",
         PasswordSource::Stdin => "stdin（-password-stdin）",
     }
-}
-
-/// DEK 指纹：SHA-256 的前 8 字节，16 个 hex 字符。
-///
-/// 指纹**不是秘密**，所以 `--debug` 打它不需要警告。完整 DEK 只走
-/// `-reveal-keys`（sev-02 决定 2）。
-fn dek_fingerprint(dek: &[u8]) -> String {
-    let digest = Sha256::digest(dek);
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn preview(sql: &str) -> String {

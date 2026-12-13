@@ -65,6 +65,41 @@ use crate::keys_store::{KeysStore, KeysStoreError};
 /// （密钥文件字节布局）是**三个**独立的版本号：改一个不必然改另一个。
 pub const APP_SCHEMA_VERSION: u32 = 1;
 
+/// 新建口令的最小长度，按**字符**计而非字节。
+///
+/// 中文口令是合法的，所以必须走 `chars().count()`：按字节算会让 4 个中文字
+/// （12 字节）被误判成 12 字符而通过，也会让 12 个中文字（36 字节）被算成 36。
+/// 两个方向都错，所以这条有专门的测试盯着。
+///
+/// # 为什么只在建库时强制
+///
+/// [`Vault::unlock`] **绝不**强制这一条：任何能解开 DB_KEY 的凭据都必须被接受。
+/// 在 open 时加门槛**安全性上收益为零** —— Argon2id（64 MiB / 3 轮 / 4 通道）
+/// 已经保证了爆破成本，口令长度只影响「用户选的口令在不在爆破可行域内」，
+/// 而那在建库时就已决定。
+///
+/// 反过来，在 open 时强制会把「早期建的弱口令库」变成**打不开的库** ——
+/// 那是把安全策略变成数据丢失，代价远大于收益。
+///
+/// # 为什么不设常见口令黑名单
+///
+/// 黑名单需要一份词表，那是一份要持续维护的数据资产（来源、体积、更新节奏），
+/// 而收益不明确：长度门槛已经挡住 `123456` 这类。若将来要做，
+/// 应独立评估词表来源与体积，不要顺手塞进来。
+const MIN_PASSWORD_CHARS: usize = 12;
+
+/// 校验**新建**口令的强度。理由与边界见 [`MIN_PASSWORD_CHARS`]。
+fn validate_password_strength(password: &str) -> Result<(), VaultError> {
+    let provided = password.chars().count();
+    if provided < MIN_PASSWORD_CHARS {
+        return Err(VaultError::WeakPassword {
+            provided,
+            minimum: MIN_PASSWORD_CHARS,
+        });
+    }
+    Ok(())
+}
+
 /// 一个 Vault 的定位符：数据库文件与密钥文件的路径。
 ///
 /// 它**不持有**任何秘密，也不持有连接 —— 那两样都只在 [`UnlockedVault`] 里。
@@ -123,6 +158,17 @@ pub enum VaultError {
     ///
     /// `create` 拒绝覆盖已有金库 —— 静默销毁一个金库比报错糟糕得多。
     AlreadyExists,
+    /// 新建口令太短。只携带**计数**，绝不携带口令本身。
+    ///
+    /// 只在 [`Vault::create`] 强制；[`Vault::unlock`] **绝不**强制 ——
+    /// 在打开路径上加长度门槛安全性收益为零，却会把早期建的弱口令库
+    /// 变成打不开的库，那是把安全策略变成数据丢失。
+    WeakPassword {
+        /// 实际提供的字符数。
+        provided: usize,
+        /// 要求的最低字符数。
+        minimum: usize,
+    },
     /// 凭据不对，或密钥文件损坏/被篡改。
     ///
     /// **这两种原因刻意不可区分**（§7 B3）。文案里也不得出现槽位名称。
@@ -160,6 +206,11 @@ impl std::fmt::Display for VaultError {
             Self::Db(e) => write!(f, "数据库操作失败: {e}"),
             Self::Format(e) => write!(f, "密钥文件格式非法: {e}"),
             Self::AlreadyExists => write!(f, "Vault 已存在，不会覆盖它"),
+            // 只报计数。口令本身、它的前缀、它的哈希都不报 ——
+            // 错误会进日志，而日志不是放凭据的地方。
+            Self::WeakPassword { provided, minimum } => {
+                write!(f, "口令强度不足: {provided} 个字符，至少需要 {minimum} 个")
+            }
             // 恒定字符串。不提凭据种类、不提槽、不提是哪一步失败 ——
             // 那些都会让读取者获知文件里有哪些槽（§7 B3）。
             Self::AuthenticationFailed => write!(f, "凭据无效或密钥文件无法验证"),
@@ -184,7 +235,8 @@ impl std::error::Error for VaultError {
             | Self::NotFound
             | Self::SlotMissing(_)
             | Self::GenerationExhausted
-            | Self::InstanceLocked => None,
+            | Self::InstanceLocked
+            | Self::WeakPassword { .. } => None,
         }
     }
 }
@@ -249,6 +301,11 @@ impl Vault {
     /// 数据库创建失败时会**删掉已写入的密钥文件**（§9.3 的要求），
     /// 不留「有钥无库」的孤儿。
     pub fn create(&self, password: &str, recovery: &str) -> Result<UnlockedVault, VaultError> {
+        // 口令强度**先于一切**：它是最便宜的拒绝，而且拒绝时什么副作用都没产生。
+        // 放在取锁之后也能对，但那时已经创建了一个锁文件 ——
+        // 一个因为口令太短而失败的操作不该在磁盘上留下痕迹。
+        validate_password_strength(password)?;
+
         // §9：打开数据库前取单实例锁。**先于一切文件系统写入** ——
         // 两个进程同时 create 时，锁保证只有一个能走到写文件那一步。
         let instance_lock = InstanceLock::acquire(&self.db_path)?;
@@ -406,6 +463,33 @@ impl UnlockedVault {
     #[must_use]
     pub fn vault_uuid(&self) -> [u8; 16] {
         self.vault_uuid
+    }
+
+    /// 重新读回并验证密钥文件，返回解析后的内容。
+    ///
+    /// # 为什么是「重新读」而不是返回句柄里那一份
+    ///
+    /// [`UnlockedVault`] 在 [`Vault::unlock`] 里读过一次密钥文件，用完就丢了
+    /// —— 它只需要 DB_KEY。留一份在句柄里意味着「轮换之后内存里那份是旧的」，
+    /// 而 [`UnlockedVault::change_password`] 正是从磁盘重读的（§7.1 的要求：
+    /// 轮换要基于落盘的那一份）。这里跟着同一条规则走。
+    ///
+    /// # 返回的是结构，不是秘密
+    ///
+    /// `KeysFile` 里的字段全是**明文可公开**的：UUID、generation、KDF 参数、
+    /// 每槽的 salt 与 nonce。salt 的意义就是公开（它让同一凭据在不同槽里
+    /// 走出不同的 KEK），KDF 参数必须公开（否则换参数后解不开）。
+    /// **DB_KEY 不在里面** —— 它被 AEAD 包在各槽的 `wrapped` 里。
+    ///
+    /// 读回时会用句柄里的 DB_KEY 验头部认证码，所以失败意味着文件在
+    /// 解锁之后被改动过。
+    ///
+    /// # 错误
+    ///
+    /// [`VaultError::Keys`]：读不了、验不过或格式非法。
+    pub fn keys_file(&self) -> Result<KeysFile, VaultError> {
+        let store = KeysStore::open(self.vault.keys_path());
+        Ok(store.load(&self.db_key)?)
     }
 
     /// 换主密码（§9.2：`Unlocked → Unlocked`，DB_KEY **不变**）。

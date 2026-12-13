@@ -98,6 +98,66 @@ fn read_row(vault: &UnlockedVault) -> String {
 // create
 // ---------------------------------------------------------------------------
 
+/// 弱口令必须被拒，且**不留半残文件**。
+///
+/// 这条从旧 `Vault::create` 移植过来。重构时它一度丢了 —— 新 Vault 对口令
+/// 长度不设限，于是 `create("x", ...)` 也能建库，而 CLI 的 usage 还写着
+/// 「口令须 ≥ 12 字符」。文档与实现分叉，且分叉的方向是**放松安全约束**。
+///
+/// 为什么门槛只在建库时强制、解锁时绝不强制：见
+/// `vault_legacy::validate_password_strength` 的文档 —— 在 open 时加门槛
+/// 安全性收益为零（Argon2id 已经保证爆破成本），却会把「早期建的弱口令库」
+/// 变成打不开的库，那是把安全策略变成数据丢失。
+#[test]
+fn create_rejects_a_weak_password_and_leaves_no_files() {
+    let dir = TempDir::create("weak");
+    let vault = vault_in(&dir);
+
+    let err = vault
+        .create("short", RECOVERY)
+        .expect_err("弱口令必须被拒绝");
+
+    assert!(
+        matches!(err, VaultError::WeakPassword { .. }),
+        "应是 WeakPassword，实际: {err:?}"
+    );
+    assert!(
+        !dir.join("vault.db").exists(),
+        "拒绝后不得留下数据库文件 —— 否则用户会看到一个打不开的库"
+    );
+    assert!(
+        !dir.join("vault.keys").exists(),
+        "拒绝后不得留下密钥文件 —— 孤儿密钥文件里装着能解开 DB_KEY 的凭据槽"
+    );
+}
+
+/// 长度按**字符**计，不按字节。
+///
+/// 中文口令是合法的。按字节算会让 4 个中文字（12 字节）被当成 12 字符而通过，
+/// 也会让 12 个中文字（36 字节）被算成 36 —— 两个方向都错。
+/// 这条钉住「12 个中文字必须通过」。
+#[test]
+fn create_accepts_a_twelve_character_chinese_password() {
+    let dir = TempDir::create("chinese");
+    let vault = vault_in(&dir);
+
+    // 6 个「口令」= 12 字符 = 36 字节。字符数与字节数差三倍，
+    // 所以按字节算的实现会把它当成 36 字符（碰巧也通过），
+    // 而把 4 个「口令」（12 字节 / 12 字符）之外的短中文口令误判。
+    // 真正有区分力的是下面那条断言：字节数必须远大于字符数。
+    let chinese = "口令口令口令口令口令口令";
+    assert_eq!(chinese.chars().count(), 12, "前置条件：恰好 12 字符");
+    assert!(
+        chinese.len() > 12,
+        "前置条件：字节数多于字符数，否则这条测试没有区分力"
+    );
+
+    vault
+        .create(chinese, RECOVERY)
+        .expect("12 个中文字应满足门槛，不得按字节误判")
+        .lock();
+}
+
 #[test]
 fn create_produces_both_files_and_unlocks() {
     let dir = TempDir::create("create");

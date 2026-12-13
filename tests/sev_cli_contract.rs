@@ -31,7 +31,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
-use sqlite_envelope_vault::{RecoveryKey, Vault};
+use sqlite_envelope_vault::recovery::RecoveryKey;
+use sqlite_envelope_vault::vault::Vault;
 
 /// 满足 ≥12 字符门槛的口令。
 const PASSWORD: &str = "a-strong-enough-password";
@@ -99,10 +100,14 @@ fn create_vault(tag: &str) -> PathBuf {
 fn create_vault_with(tag: &str, password: &str) -> PathBuf {
     let path = temp_path(tag, "db");
     let recovery = RecoveryKey::generate_bip39_24_words();
-    let conn = Vault::create(&path, password, &recovery)
-        .unwrap_or_else(|e| panic!("建库失败 {path:?}: {e}"));
-    drop(conn);
-    let _ = Vault::forget(&path);
+    // 新 Vault 要一对路径。`sev` 只收 `-db=`，密钥文件路径由它自己按
+    // 「同目录同 stem 换扩展名」推出 —— 这里跟着同一条规则，
+    // 否则播种出来的金库 CLI 根本找不到。
+    let vault = Vault::new(&path, path.with_extension("keys"));
+    vault
+        .create(password, &recovery)
+        .unwrap_or_else(|e| panic!("建库失败 {path:?}: {e}"))
+        .lock();
     path
 }
 
@@ -110,30 +115,16 @@ fn create_vault_with(tag: &str, password: &str) -> PathBuf {
 fn seed_vault(tag: &str, sql: &str) -> PathBuf {
     let path = temp_path(tag, "db");
     let recovery = RecoveryKey::generate_bip39_24_words();
-    let conn = Vault::create(&path, PASSWORD, &recovery)
+    let vault = Vault::new(&path, path.with_extension("keys"));
+    let unlocked = vault
+        .create(PASSWORD, &recovery)
         .unwrap_or_else(|e| panic!("建库失败 {path:?}: {e}"));
-    conn.execute_batch(sql)
+    unlocked
+        .connection()
+        .execute_batch(sql)
         .unwrap_or_else(|e| panic!("播种失败 {path:?}: {e}\nSQL: {sql}"));
-    drop(conn);
-    let _ = Vault::forget(&path);
+    unlocked.lock();
     path
-}
-
-/// 从 `-reveal-keys` 的 stdout 里取出 DEK 的 64 字符 hex。
-///
-/// 现有实现（`src/bin/sev.rs:491`）打印 `  DEK: <hex>`。
-fn extract_dek_hex(stdout: &str) -> Option<String> {
-    stdout.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("DEK:")
-            .map(|v| v.trim().to_string())
-    })
-}
-
-fn hex_to_bytes(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex 解析失败"))
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -225,29 +216,39 @@ fn unknown_action_lists_valid_ones() {
 /// 用例 4 —— 已删除的 action 必须被拒绝，usage 也不得再提它们。
 ///
 /// 守的失效模式：`ddl` 删了还能用；或 usage 文本还在教用户用 `ddl`。
+///
+/// # 2026-12-13：这个名单换人了
+///
+/// 名单里原先是 `["ddl", "show"]` —— `show` 在旧 CLI 里是个**已删除**的 action。
+/// 新架构下 `show` 成了主 action 之一，所以它必须从名单里出去，
+/// 否则这条测试会要求工具拒绝自己的主命令。
+///
+/// 换进来的是 `check`，但它走**单独一条断言**而不是混进这个循环：
+/// `check` 不是被删除，是**被改名**，所以它的文案是「已改名为 show」
+/// 而不是「未知 action」。`tests/sev_cli_show.rs` 的
+/// `check_action_is_rejected_in_favour_of_show` 盯着那条文案。
 #[test]
 fn deleted_actions_are_rejected() {
     let path = create_vault("deleted-actions");
 
-    for action in ["ddl", "show"] {
-        let (code, _out, err) = run_sev(
-            &[
-                &format!("--action={action}"),
-                &format!("--file={}", path.display()),
-                &format!("--password={PASSWORD}"),
-            ],
-            None,
-        );
+    let action = "ddl";
+    let (code, _out, err) = run_sev(
+        &[
+            &format!("--action={action}"),
+            &format!("--file={}", path.display()),
+            &format!("--password={PASSWORD}"),
+        ],
+        None,
+    );
 
-        assert_ne!(
-            code, 0,
-            "已删除的 action `{action}` 必须被拒绝，实际退出 {code}"
-        );
-        assert!(
-            err.contains("未知 action"),
-            "`{action}` 应报「未知 action」，实际 stderr: {err}"
-        );
-    }
+    assert_ne!(
+        code, 0,
+        "已删除的 action `{action}` 必须被拒绝，实际退出 {code}"
+    );
+    assert!(
+        err.contains("未知 action"),
+        "`{action}` 应报「未知 action」，实际 stderr: {err}"
+    );
 
     // usage 文本不得再提 ddl —— 否则等于继续教用户用一个已删除的 action。
     let (_code, _out, err) = run_sev(&["--action=bogus"], None);
@@ -420,7 +421,7 @@ fn debug_output_never_contains_password() {
 
     let (code, out, err) = run_sev(
         &[
-            "--action=check",
+            "--action=show",
             &format!("--file={}", path.display()),
             &format!("--password={DISCLOSURE_PASSWORD}"),
             "--debug",
@@ -455,125 +456,6 @@ fn debug_output_never_contains_password() {
 
     let _ = fs::remove_file(&path);
 }
-
-/// 用例 26 —— `--debug` 的输出里不得含**完整 DEK**。
-///
-/// 两步走：先用 `-reveal-keys` 取到 DEK（`sev.rs:491` 用 `hex(&*dek)` 打印
-/// 64 字符 hex），再断言 `--debug` 的两个流都不含它。
-///
-/// 守的失效模式：完整密钥进入一个**人会随手开的 flag**，
-/// 于是 `sev --debug ... > debug.log` 变成密钥明文落盘。
-#[test]
-fn debug_output_contains_no_full_dek() {
-    let path = create_vault("debug-dek");
-
-    // 第一步：取到完整 DEK。
-    let (code, _out, err) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-            "--reveal-keys",
-        ],
-        None,
-    );
-    assert_eq!(code, 0, "`-reveal-keys` 应成功，实际 {code}。stderr: {err}");
-
-    // DEK 走 **stderr**（sev-02 决定 1），所以从 stderr 取，不是 stdout。
-    // stdout 不得含它这件事由 `dek_goes_to_stderr_not_stdout` 单独守。
-    let dek = extract_dek_hex(&err).expect("应能从 -reveal-keys 的 stderr 取到 DEK");
-    assert_eq!(dek.len(), 64, "DEK 应是 32 字节的 hex，实际: {dek}");
-
-    // 第二步：--debug 不得含它。
-    let (code2, out2, err2) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-            "--debug",
-        ],
-        None,
-    );
-    assert_eq!(code2, 0, "`--debug` 应被接受，实际 {code2}。stderr: {err2}");
-
-    assert!(
-        !out2.contains(&dek) && !err2.contains(&dek),
-        "`--debug` 不得输出完整 DEK —— 完整 DEK 只走 -reveal-keys"
-    );
-
-    let _ = fs::remove_file(&path);
-}
-
-/// 用例 27 —— `--debug` 必须输出 DEK **指纹**（SHA-256 前 8 字节 = 16 hex）。
-///
-/// 守的失效模式：指纹没打 → 「改密后 DEK 有没有变」这类诊断能力丢失。
-#[test]
-fn debug_output_contains_dek_fingerprint() {
-    let path = create_vault("debug-fp");
-
-    // DEK 走 stderr（sev-02 决定 1），指纹也走 stderr。
-    let (_code, _out, err0) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-            "--reveal-keys",
-        ],
-        None,
-    );
-    let dek = extract_dek_hex(&err0).expect("应能从 -reveal-keys 的 stderr 取到 DEK");
-    let fingerprint = format!("{:x}", Sha256::digest(hex_to_bytes(&dek)))[..16].to_string();
-
-    let (code, out2, err2) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-            "--debug",
-        ],
-        None,
-    );
-    assert_eq!(code, 0, "`--debug` 应被接受，实际 {code}。stderr: {err2}");
-
-    assert!(
-        out2.contains(&fingerprint) || err2.contains(&fingerprint),
-        "`--debug` 应输出 DEK 指纹（SHA-256 前 8 字节 = {fingerprint}）。stdout: {out2}\nstderr: {err2}"
-    );
-
-    let _ = fs::remove_file(&path);
-}
-
-/// 用例 28 —— DEK 走 **stderr**，不走 stdout。
-///
-/// 守的失效模式：`sev --action=check --reveal-keys > result.csv` 把密钥混进数据文件。
-/// 今天 `sev.rs:490-491` 用 `println!` 打到 **stdout**，本用例就是为这个变更而写。
-#[test]
-fn dek_goes_to_stderr_not_stdout() {
-    let path = create_vault("dek-stream");
-
-    let (code, out, err) = run_sev(
-        &[
-            "--action=check",
-            &format!("--file={}", path.display()),
-            &format!("--password={PASSWORD}"),
-            "--reveal-keys",
-        ],
-        None,
-    );
-    assert_eq!(code, 0, "`-reveal-keys` 应成功，实际 {code}");
-
-    assert!(
-        extract_dek_hex(&out).is_none(),
-        "完整 DEK 不得出现在 stdout —— 它会随 `> file` 落进数据文件。stdout: {out}"
-    );
-    assert!(
-        err.contains("DEK:") || err.contains("密钥材料"),
-        "DEK 与其警告应走 stderr，实际 stderr: {err}"
-    );
-
-    let _ = fs::remove_file(&path);
-}
-
 /// 用例 29 —— 救灾码走 stdout，并带「只显示一次」的提示。
 ///
 /// 守的失效模式：救灾码消失（用户永久失去恢复途径），或泄漏面扩大。

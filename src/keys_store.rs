@@ -189,18 +189,33 @@ impl KeysStore {
     }
 }
 
-/// 取正式文件的父目录。拒绝空父目录（路径就是根或空串），
-/// 因为那意味着调用方给了一个无法定位目录的相对路径。
+/// 取正式文件的父目录。
+///
+/// # 空父目录是「当前目录」，不是错误
+///
+/// `Path::new("vault.keys").parent()` 返回 `Some("")` —— 一个**空路径**。
+/// 空路径在 POSIX 里就是当前目录，所以它是可用的，不是「无法定位」。
+/// 这里把空串归一成 `"."`：`File::open(".")` 在 Unix 上能拿到目录句柄，
+/// 于是 rename 之后的目录同步照常工作。
+///
+/// 原先这里把空串当错误拒绝，于是 `sev -db=vault.db`（在 cwd 下建库，
+/// 最普通的调用方式）整条失败，报「密钥文件路径没有父目录」。
+/// 那是重构时实测出来的真 bug，不是预防性改动。
+///
+/// # 仍然拒绝的情况
+///
+/// `parent()` 返回 `None` 时才报错：那是路径为根（`/`）或为空串，
+/// 这两种确实没有可写的目录。
 fn parent_dir(target: &Path) -> Result<&Path, KeysStoreError> {
-    target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            KeysStoreError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "密钥文件路径没有父目录",
-            ))
-        })
+    match target.parent() {
+        // 裸文件名：父目录就是当前目录。
+        Some(p) if p.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(p) => Ok(p),
+        None => Err(KeysStoreError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "密钥文件路径没有父目录",
+        ))),
+    }
 }
 
 /// 用 `db_key` 重算头部认证码，覆盖 `bytes` 尾部。
