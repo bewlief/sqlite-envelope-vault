@@ -411,12 +411,19 @@ fn sync_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Windows：`File::sync_all` 在 Windows 上映射到 `FlushFileBuffers`。
+#[cfg(windows)]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    Ok(())
+}
+
 /// 非 unix 平台：同步语义尚未验证，**显式失败**而不是静默降级。
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn sync_file(_file: &File) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "文件同步语义尚未在非 Unix 平台验证；拒绝静默降级",
+        "文件同步语义尚未在当前平台验证；拒绝静默降级",
     ))
 }
 
@@ -452,11 +459,24 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     handle.sync_all()
 }
 
-/// 非 unix 平台：目录同步语义未验证，**显式失败**而不是静默跳过。
-#[cfg(not(unix))]
+/// Windows：目录同步语义尚未验证，**显式失败**而不是静默跳过。
+///
+/// Windows 上没有与 POSIX「对目录句柄 fsync」等价的已验证原语，
+/// 静默返回 `Ok` 会让 §5 第 7 步凭空消失 —— 断电后可能拿到一个
+/// 结构合法但目录项陈旧的 vault.keys。
+#[cfg(windows)]
 fn sync_dir(_dir: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "目录同步语义尚未在非 Unix 平台验证；拒绝静默降级",
+        "目录同步语义尚未在 Windows 上验证；拒绝静默跳过",
+    ))
+}
+
+/// 非 unix 平台：目录同步语义未验证，**显式失败**而不是静默跳过。
+#[cfg(not(any(unix, windows)))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "目录同步语义尚未在当前平台验证；拒绝静默降级",
     ))
 }

@@ -284,12 +284,38 @@ fn open_with_raw_key(
             .map_err(DbError::Permissions)?;
     }
 
-    // 只含十六进制字符，不存在注入面：db_key 是字节数组，`{b:02x}` 的输出
-    // 恒为 [0-9a-f]，无法构造出引号或分号。
-    let hex: String = db_key.iter().map(|b| format!("{b:02x}")).collect();
-    let statement = format!("PRAGMA key = \"x'{hex}'\";");
+    // 拼出 `PRAGMA key = "x'<64 hex>'";`，但**不走 `String`**。
+    //
+    // 理由是这条 SQL 含着 DB_KEY 的完整十六进制：`String` 落在堆上，drop 后
+    // 那块内存既不会被清零、也无法再被清零（堆块可能已被复用或换出），
+    // 而 `Zeroizing` 只能对它拥有的缓冲区做逐字节写零。
+    //
+    // 长度不写死数字，全部由 `prefix.len()` / `DB_KEY_LEN` 推导 —— 前缀是
+    // 16 字节而不是 15，这类 off-by-one 若写成字面量，编译器不会报错，
+    // 只会在运行时 panic 或拼出一条语法错误的 PRAGMA。
+    const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+    const PREFIX: &[u8] = b"PRAGMA key = \"x'";
+    const SUFFIX: &[u8] = b"'\";";
+    const HEX_LEN: usize = DB_KEY_LEN * 2;
+    const STATEMENT_LEN: usize = PREFIX.len() + HEX_LEN + SUFFIX.len();
 
-    conn.execute_batch(&statement)
+    let mut statement_buf = zeroize::Zeroizing::new([0u8; STATEMENT_LEN]);
+    statement_buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    // 只含十六进制字符，不存在注入面：db_key 是字节数组，查表输出恒为
+    // [0-9a-f]，无法构造出引号或分号。
+    for (i, &byte) in db_key.iter().enumerate() {
+        let at = PREFIX.len() + i * 2;
+        statement_buf[at] = HEX_CHARS[(byte >> 4) as usize];
+        statement_buf[at + 1] = HEX_CHARS[(byte & 0x0f) as usize];
+    }
+    let suffix_at = PREFIX.len() + HEX_LEN;
+    statement_buf[suffix_at..].copy_from_slice(SUFFIX);
+
+    // 缓冲区按构造只含 ASCII（前后缀是字面量，中段是 [0-9a-f]），
+    // from_utf8 恒成功；保留错误分支是为了不引入 unwrap/expect。
+    let statement = std::str::from_utf8(&statement_buf[..]).map_err(|_| DbError::RawKeyRejected)?;
+
+    conn.execute_batch(statement)
         .map_err(|_| DbError::RawKeyRejected)?;
     Ok(conn)
 }

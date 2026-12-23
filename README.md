@@ -11,8 +11,8 @@ SQLCipher 加密的 SQLite 数据库 + 独立密钥元数据文件（`vault.keys
 > **状态：可构建，全量测试通过。**
 >
 > 2026-12-13 实测：`bash scripts/check.sh --full` 全绿，
-> `cargo test` 与 `cargo test --all-features` 各 **263 passed / 0 failed**。
-> 测试数字由 `scripts/check.sh` 产出，本文档不再手维护分解。
+> `cargo test` 与 `cargo test --all-features` 各 **272 passed / 0 failed**
+>（以 `scripts/check.sh --full` 的实时输出为准）。
 
 ## 命令行工具 `sev`
 
@@ -39,6 +39,14 @@ sev -action=query  -db=<db> -password=<值> -sql=<语句|@文件> [-output=<结�
 
 **退出码**：`0` 成功（含 `-help`） / `1` 用法错误 / `2` 认证失败 /
 `3` 文件问题 / `4` SQL 失败。
+
+## 构建、打包与测试
+
+- 构建：`cargo build --bin sev` / `cargo build --release --bin sev`
+- 安装：`cargo install --path . --bin sev`（`publish = false`，未发布）
+- 质量门禁：`bash scripts/check.sh`（快档）/ `bash scripts/check.sh --full`（全档）
+- 详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)（构建/打包）与
+  [docs/TESTING.md](docs/TESTING.md)（测试层级与 CLI E2E）。
 
 ---
 

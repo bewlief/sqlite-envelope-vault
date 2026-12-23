@@ -980,7 +980,9 @@ impl KeysFile {
         }
 
         let mut slots = Vec::with_capacity(usize::from(slot_count));
-        let mut seen: Vec<u8> = Vec::with_capacity(usize::from(slot_count));
+        // 规范 §4：槽记录按 slot_id 严格升序排列，不允许无序、逆序或重复。
+        // 初值 0 小于所有合法 slot_id（1/2/3），故第一条不会被误判为重复。
+        let mut last_slot_id = 0u8;
         for i in 0..slot_count {
             let base = slots_offset + SLOT_LEN * usize::from(i);
             let slot_id = bytes[base + SLOT_OFF_ID];
@@ -988,10 +990,11 @@ impl KeysFile {
             if !is_known_slot_id(slot_id) {
                 return Err(KeysFileError::UnknownSlotId { found: slot_id });
             }
-            if seen.contains(&slot_id) {
+
+            if slot_id <= last_slot_id {
                 return Err(KeysFileError::DuplicateSlotId { slot_id });
             }
-            seen.push(slot_id);
+            last_slot_id = slot_id;
 
             slots.push(KeySlot {
                 slot_id,
@@ -1111,20 +1114,20 @@ impl KeysFile {
             }
         }
 
-        // A14：标识已知且不重复。
-        let mut seen: Vec<u8> = Vec::with_capacity(self.slots.len());
+        // A14：标识已知、不重复，且按 slot_id 严格单调升序。
+        let mut last_slot_id = 0u8;
         for slot in &self.slots {
             if !is_known_slot_id(slot.slot_id) {
                 return Err(KeysFileError::UnknownSlotId {
                     found: slot.slot_id,
                 });
             }
-            if seen.contains(&slot.slot_id) {
+            if slot.slot_id <= last_slot_id {
                 return Err(KeysFileError::DuplicateSlotId {
                     slot_id: slot.slot_id,
                 });
             }
-            seen.push(slot.slot_id);
+            last_slot_id = slot.slot_id;
         }
 
         Ok(())

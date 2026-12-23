@@ -91,6 +91,12 @@ pub const APP_SCHEMA_VERSION: u32 = 1;
 /// 应独立评估词表来源与体积，不要顺手塞进来。
 const MIN_PASSWORD_CHARS: usize = 12;
 
+/// 救灾码的最低字符数要求：至少16字符
+///
+/// 恢复槽与主密码槽包裹同意吧DB_KEY，若允许空串或过短凭据作为恢复码，
+/// 攻击者可以完全绕过主密码的高强度门槛，直接暴力破译恢复槽
+const MIN_RECOVERY_CHARS: usize = 16;
+
 /// 校验**新建**口令的强度。理由与边界见 [`MIN_PASSWORD_CHARS`]。
 fn validate_password_strength(password: &str) -> Result<(), VaultError> {
     let provided = password.chars().count();
@@ -98,6 +104,18 @@ fn validate_password_strength(password: &str) -> Result<(), VaultError> {
         return Err(VaultError::WeakPassword {
             provided,
             minimum: MIN_PASSWORD_CHARS,
+        });
+    }
+    Ok(())
+}
+
+/// 校验 新建/轮换 救灾码的强度
+fn validate_recovery_strength(recovery: &str) -> Result<(), VaultError> {
+    let provided = recovery.trim().chars().count();
+    if provided < MIN_RECOVERY_CHARS {
+        return Err(VaultError::WeakPassword {
+            provided,
+            minimum: MIN_RECOVERY_CHARS,
         });
     }
     Ok(())
@@ -308,6 +326,7 @@ impl Vault {
         // 放在取锁之后也能对，但那时已经创建了一个锁文件 ——
         // 一个因为口令太短而失败的操作不该在磁盘上留下痕迹。
         validate_password_strength(password)?;
+        validate_recovery_strength(recovery)?;
 
         // §9：打开数据库前取单实例锁。**先于一切文件系统写入** ——
         // 两个进程同时 create 时，锁保证只有一个能走到写文件那一步。
@@ -538,6 +557,8 @@ impl UnlockedVault {
         // 在触碰磁盘之前拒绝，弱凭据不会留下任何痕迹。
         if slot_id == SLOT_ID_PASSWORD {
             validate_password_strength(new_credential)?;
+        } else if slot_id == SLOT_ID_RECOVERY {
+            validate_recovery_strength(new_credential)?;
         }
 
         let store = KeysStore::open(self.vault.keys_path());

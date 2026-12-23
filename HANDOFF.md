@@ -23,6 +23,9 @@ bash scripts/check.sh --full   # 全档：加 test×2 + 两个 bin 冒烟，2-4 
 ```
 
 **门禁的定义在 `scripts/check.sh`，本文档不再复述命令清单。**
+
+测试矩阵与 CLI E2E 的说明见 [docs/TESTING.md](docs/TESTING.md)；
+构建/打包见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 2026-12-11 之前的写法是本文档与 VERIFICATION.md 各自抄一遍命令，
 而没有任何东西执行它 —— 后果是 `cargo doc` 漏在清单外，两处 rustdoc 断链
 一直留在库里没人发现，手维护的测试数字也反复腐烂。
@@ -512,6 +515,8 @@ debug 构建下同项 2358 ms，相差约 18 倍。
 - `VERIFICATION.md` —— 历史验证报告（旧自定义 VFS 架构，2026-12-06），保留作证据。
 - `design.md` —— **历史设计**（信封 v5，自定义 VFS），已被 SQLCipher 架构取代。
 - `README.md` —— 入口。
+- `docs/DEVELOPMENT.md` —— 构建、打包与发布前检查。
+- `docs/TESTING.md` —— 测试层级、CLI E2E 与质量门禁。
 
 ### 已落地：SQLCipher 迁移（分支 `feat/sqlcipher-envelope`）
 

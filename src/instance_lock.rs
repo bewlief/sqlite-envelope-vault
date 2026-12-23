@@ -134,15 +134,28 @@ fn flock_exclusive(file: &File) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// Windows 平台：`LockFileEx` 尚未实现，**显式失败**而不是静默不加锁。
+///
+/// `LockFileEx` 是 per-file-handle 且可被继承的语义，与 `flock` 不同，
+/// 需按 design.md §9 单独验证后才能接上。静默返回 `Ok` 会让「单实例约束」
+/// 在 Windows 上凭空消失 —— 两个进程可以同时认定自己持有锁。
+#[cfg(windows)]
+fn flock_exclusive(_file: &File) -> Result<(), VaultError> {
+    Err(VaultError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows 的 LockFileEx 互斥原语尚未实现与验证；拒绝静默失去单实例约束",
+    )))
+}
+
 /// 非 unix 平台：flock 不可用，**显式失败**而不是静默不加锁。
 ///
 /// design.md §9 要求按平台验证；Windows 的等效原语（`LockFileEx`）
 /// 语义不同（per-file-handle 且可被继承），尚未验证。静默返回 `Ok`
 /// 会让「单实例约束」在非 Unix 上凭空消失，所以这里拒绝继续。
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn flock_exclusive(_file: &File) -> Result<(), VaultError> {
     Err(VaultError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "单实例锁仅在 Unix 上受支持；当前平台没有已验证的 flock 等价实现",
+        "单实例锁仅在 Unix/Windows 上受支持；当前平台没有已验证的互斥原语",
     )))
 }

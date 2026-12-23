@@ -15,7 +15,11 @@ use crate::error::{Result, VaultError};
 use crate::keys_file::DB_KEY_LEN;
 
 /// Windows 凭据管理器 / DPAPI 提供商（骨架）。
-#[derive(Clone, Copy, Debug, Default)]
+// #[derive(Clone, Copy, Debug, Default)]
+
+// gemini fix
+#[derive(Clone, Debug, Default)]
+
 pub struct WinKeychainProvider {
     target_name: String,
 }

@@ -1103,6 +1103,7 @@ fn split_statements(sql: &str) -> Vec<&str> {
     let mut in_single = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut in_bracket = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
@@ -1165,11 +1166,18 @@ fn split_statements(sql: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-
+        if in_bracket {
+            if c == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
         match c {
             b'\'' => in_single = true,
             b'"' => in_double = true,
             b'`' => in_backtick = true,
+            b'[' => in_bracket = true,
             b'-' if next == Some(b'-') => {
                 in_line_comment = true;
                 i += 2;
@@ -1181,7 +1189,7 @@ fn split_statements(sql: &str) -> Vec<&str> {
                 continue;
             }
             b';' => {
-                if trigger_body_depth == 0 {
+                if trigger_body_depth == 0 && !in_bracket {
                     // 切片边界都落在 ASCII 上（`;` 是 ASCII，`start` 要么是 0
                     // 要么是某个 `;` 之后），所以按字节切一定是字符边界。
                     let piece = sql[start..i].trim();

@@ -14,6 +14,7 @@
 
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::bip39_chinese_words::WORDS as CHINESE_WORDS;
 use crate::bip39_words::WORDS as ENGLISH_WORDS;
@@ -50,8 +51,8 @@ impl RecoveryKey {
     ///
     /// 256-bit 熵 + 8-bit SHA-256 校验和，与比特币生态的助记词完全兼容。
     pub fn generate_bip39_24_words() -> String {
-        let mut entropy = [0u8; ENTROPY_BYTES];
-        rand::rngs::OsRng.fill_bytes(&mut entropy);
+        let mut entropy = Zeroizing::new([0u8; ENTROPY_BYTES]);
+        rand::rngs::OsRng.fill_bytes(&mut *entropy);
         let indices = Self::entropy_to_indices(&entropy);
         Self::indices_to_words(&indices, &ENGLISH_WORDS)
     }
@@ -84,8 +85,8 @@ impl RecoveryKey {
     ///
     /// 与英文版共用同一套熵与校验和方案，仅词表不同。
     pub fn generate_bip39_chinese_24() -> String {
-        let mut entropy = [0u8; ENTROPY_BYTES];
-        rand::rngs::OsRng.fill_bytes(&mut entropy);
+        let mut entropy = Zeroizing::new([0u8; ENTROPY_BYTES]);
+        rand::rngs::OsRng.fill_bytes(&mut *entropy);
         let indices = Self::entropy_to_indices(&entropy);
         Self::indices_to_words(&indices, &CHINESE_WORDS)
     }
@@ -136,8 +137,8 @@ impl RecoveryKey {
     /// 形如 `ABCD-1234-EFGH-JKMN-PQRS-TWXY`：前 23 位为 Crockford Base32 熵，
     /// 第 24 位是加权模 32 校验符，能捕获单字手误与相邻字符错位。
     pub fn generate_filevault_key() -> String {
-        let mut raw = [0u8; 15];
-        rand::rngs::OsRng.fill_bytes(&mut raw);
+        let mut raw = Zeroizing::new([0u8; 15]);
+        rand::rngs::OsRng.fill_bytes(&mut *raw);
 
         let mut chars: Vec<char> = Vec::with_capacity(FILEVAULT_CHAR_COUNT);
         let mut bit_buf: u64 = 0;
@@ -218,7 +219,7 @@ impl RecoveryKey {
         let checksum = Self::sha256(entropy)[0];
 
         // 264 bit = 33 字节：前 32 字节是熵，末字节承载校验和。
-        let mut bits = [0u8; ENTROPY_BYTES + 1];
+        let mut bits = Zeroizing::new([0u8; ENTROPY_BYTES + 1]);
         bits[..ENTROPY_BYTES].copy_from_slice(entropy);
         bits[ENTROPY_BYTES] = checksum;
 
@@ -245,7 +246,7 @@ impl RecoveryKey {
 
     /// 把 24 个索引还原成 32 字节熵与校验和，并验证校验和。
     fn verify_bip39_checksum(indices: &[u16; BIP39_WORD_COUNT]) -> Result<()> {
-        let mut bits = [0u8; ENTROPY_BYTES + 1];
+        let mut bits = Zeroizing::new([0u8; ENTROPY_BYTES + 1]);
         for (i, &idx) in indices.iter().enumerate() {
             if idx as usize >= WORDLIST_LEN {
                 return Err(VaultError::InvalidRecoveryKey(format!(
