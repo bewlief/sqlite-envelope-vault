@@ -7,15 +7,19 @@ name: CI
 # 漏在清单外很久没人发现）。但在加这个 workflow 之前，**GitHub 上没有任何
 # 东西会跑它**，于是「门禁通过」只发生在维护者自己的机器上。
 #
-# ⚠️ 验证状态（2026-12-24）：这份 workflow **仍然没有在真实 CI 上成功跑完过**。
+# 验证状态（2026-12-24）：
 #
-# 已经发生过的事：推送到 main 后触发了两次（run 51484370428，attempt 1 与 2），
-# 两次都是两个 job 排队等 `macos-latest`，`runner_name` 始终为空，
-# 15 分钟后被取消，**没有任何 step 执行**。所以那两次既不是绿灯也不是红灯 ——
-# 是「没跑」。据此把 runner 换成了 ubuntu-latest（理由见 gate job 的注释）。
+# - run 51484370428（attempt 1 与 2，`macos-latest`）：两个 job 排队等 runner，
+#   `runner_name` 始终为空，15 分钟后被取消，**没有任何 step 执行**。
+#   既不是绿灯也不是红灯 —— 是「没跑」。据此换成 ubuntu-latest。
+# - run 51488857962（`ubuntu-latest`）：**success**。runner 立即分配，
+#   275 passed / 0 failed（与 macOS 本地一致，含 3 个 doctest）；
+#   `cargo deny check` 四项全过。
 #
-# 里面的命令都在本地实测通过，但 actions 版本、缓存行为、runner 环境、
-# 以及**测试在 Linux 上的表现**都还没有真实证据。
+# 仍未被 CI 覆盖的（换成 Linux 并没有改变这些）：
+#   - `full_sync`（F_FULLFSYNC）是 macOS-only，在 Linux 上不参与编译；
+#   - 崩溃一致性与故障注入未做；
+#   - Windows 未验证。
 
 on:
   push:
@@ -36,16 +40,14 @@ jobs:
     # job 的 `runner_name` 始终为空，排队 15 分钟后被取消，**一行代码都没
     # 执行**（见 run 51484370428）。Linux runner 充足，几乎立即分配。
     #
-    # ⚠️ 代价必须写清楚：本项目的测试**只在 macOS 上验证过**，Linux 能否
-    # 全绿未知。不要假设 `#[cfg(unix)]` 就等于「Linux 也能过」。已知的
-    # 平台相关点：
-    #   - `full_sync`（F_FULLFSYNC）是 `#[cfg(target_os = "macos")]`，
-    #     在 Linux 上不参与编译 —— 那条持久化路径在 CI 上等于没被覆盖；
-    #   - `keys_store_atomic.rs` 的只读目录与权限断言，在非 root 用户下
-    #     行为可能与 macOS 不同。
-    #
-    # 所以这一轮的价值不只是「绿不绿」：如果 Linux 上有断言挂了，那正是
-    # 「文档声称跨平台、实际只在单机验证过」的地方，越早知道越好。
+    # 换 runner 时的顾虑，与它的实测结果（run 51488857962）：
+    #   - 顾虑：测试只在 macOS 上验证过，不要假设 `#[cfg(unix)]` 就等于
+    #     「Linux 也能过」。
+    #   - 结果：**Linux 上 275 passed / 0 failed**，与 macOS 一致。
+    #     这个顾虑不成立 —— 测试套件是可移植的。
+    #   - 但有一条**没有**因此改变：`full_sync`（F_FULLFSYNC）是
+    #     `#[cfg(target_os = "macos")]`，在 Linux 上根本不参与编译。
+    #     那条持久化路径在 CI 上依然零覆盖，「Linux 全绿」不等于它被验证过。
     runs-on: ubuntu-latest
 
     steps:

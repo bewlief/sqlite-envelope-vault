@@ -4,10 +4,13 @@ version = "0.1.0"
 edition = "2021"
 description = "SQLCipher 加密的 SQLite 数据库，配独立密钥元数据文件 vault.keys"
 license = "MIT"
+repository = "https://github.com/bewlief/sqlite-envelope-vault"
+homepage = "https://github.com/bewlief/sqlite-envelope-vault"
 # 未发布到 crates.io。
 #
-# `repository` / `homepage` / `documentation` 仍缺：仓库尚未配置远端，
-# 地址未定。补齐后 `cargo package` 的元数据警告即消失。
+# `documentation` 仍缺，而且**故意不填**：那个字段通常指 docs.rs 页面，
+# 而 docs.rs 只为已发布的 crate 生成。`publish = false` 之下填一个
+# 打不开的地址，比留空更糟。
 publish = false
 #
 # MSRV 仍未声明，而且**不该凭猜写**。

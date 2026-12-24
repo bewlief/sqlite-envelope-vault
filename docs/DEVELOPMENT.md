@@ -53,9 +53,10 @@ cargo install --path . --bin sev --root /tmp/sev-install
 
 - 包在 `Cargo.toml` 中标记 `publish = false`；发布到 crates.io 不适用，
   不要执行 `cargo publish`。
-- 当前**没有** CI、远端、签名、公证或安装器。发布到其他机器需要手工
-  复制 `target/release/sev`（或 `cargo install --path .`），并在目标平台
-  重新验证；这属于已记录的发布债务。
+- CI 与远端**已有**（2026-12-24）：`.github/workflows/ci.yml` 加
+  `github.com/bewlief/sqlite-envelope-vault`。但**签名、公证与安装器仍然没有**，
+  发布到其他机器仍需手工复制 `target/release/sev`（或 `cargo install --path .`）
+  并在目标平台重新验证。
 
 ## 4. 发布前检查
 
@@ -78,8 +79,16 @@ bash scripts/check.sh --full
 
 ## 5. 已知限制
 
-- 无 CI/远端：第二平台/第二环境只能手工复跑。
-- MSRV、包级 `license` 未声明；`deny.toml` 只覆盖依赖的许可证策略。
-- 非 Unix 平台显式 `Unsupported`；Windows 原语未实现。
+- CI 只跑 `ubuntu-latest`：macOS runner 分配不到（两次 run 排队 15 分钟后被
+  取消，详见 workflow 内注释），所以 **macOS 门禁目前仍只有本地手工证据**。
+- Linux 的**测试套件**已在 CI 验证（275/275，run 51488857962）。但这不等于
+  「Linux 的同步语义验证过了」：`F_FULLFSYNC` 路径是 macOS-only、在 Linux 上
+  根本不参与编译，崩溃一致性与故障注入也仍未做。详见
+  [TESTING.md](TESTING.md) 的「已知测试缺口」。
+- MSRV 未声明：依赖侧硬下限是 1.89.0（`rusqlite` 的 `rust-version`），
+  但本 crate 未在旧工具链上实测过，理由见 `Cargo.toml` 注释。
+  包级 `license` **已**声明为 MIT。
+- 非 Unix 平台显式 `Unsupported`；Windows 原语未实现，且开发机无 Windows
+  target 可验。
 - 阶段 5（备份/恢复）与阶段 6（分平台故障注入）未完成，见
   [phase6-debts.md](phase6-debts.md)。

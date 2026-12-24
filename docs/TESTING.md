@@ -89,7 +89,18 @@ cargo mutants --file src/keys_file.rs --file src/keys_store.rs \
 - `verify_on_disk`、`sync_file`/`F_FULLFSYNC`、`sync_dir` 被禁用时，
   现有测试无法发现 —— 需要故障注入接缝（阶段 6）。
 - 阶段 5 备份/恢复未实现，无对应测试。
-- Windows/Linux 的锁/同步语义未验证；非 Unix 当前显式 `Unsupported`。
-- 无 CI/远端；跨平台回归只能手工执行。
+- **Linux：测试套件已验证，但只到「测试套件」这一层。** 2026-12-24 的 CI
+  run [51488857962](https://github.com/bewlief/sqlite-envelope-vault/actions/runs/51488857962)
+  在 `ubuntu-latest` 上跑出 **275 passed / 0 failed**，与 macOS 本地结果一致。
+  这修正了本文件此前「Linux 未验证」的说法。
+- 但**不要**读成「Linux 的锁/同步语义验证过了」。三件事仍然没答：
+  - `full_sync`（`F_FULLFSYNC`）是 `#[cfg(target_os = "macos")]`，在 Linux 上
+    **根本不参与编译** —— 那条持久化路径在 CI 上零覆盖；
+  - 崩溃一致性与故障注入仍未做（阶段 6），CI 也不做故障注入；
+  - 所以「崩溃下锁/同步语义是否成立」这个问题，Linux 与 macOS 一样未答。
+- **Windows 仍未验证**，且开发机没有 Windows target 可验。
+- CI 已存在（`.github/workflows/ci.yml`），但**只跑 `ubuntu-latest`**：
+  macOS 那两次 run 因 runner 始终分配不到而被取消（详见 workflow 内注释）。
+  于是 macOS 上的门禁目前**仍只有本地手工证据**，没有自动化背书。
 
 详见 [phase6-debts.md](phase6-debts.md)。
