@@ -15,6 +15,34 @@ allow = [
     "Unlicense",
     "WTFPL",
     "Zlib",
+    # ⚠️ `blessing` **不是许可证**，是上游元数据错误的产物，此处保留只为让
+    # `cargo deny check licenses` 继续通过 —— 删掉它会让检查失败，因为
+    # `sqlcipher-src` 声明的表达式里就有这个 token。
+    #
+    # 2026-12-24 对着依赖源码核实：`sqlcipher-src` 的 Cargo.toml 写着
+    # `license = "MIT AND BSD-3-Clause AND blessing AND WTFPL"`，而
+    # `blessing` 一词来自 SQLite  amalgamation 头里的免责声明
+    # （sqlcipher/sqlite3.h:4-8）：
+    #     "The author disclaims copyright to this source code. In place of
+    #      a legal notice, here is a blessing: ..."
+    # 即 SQLite 作者**放弃版权**、用一段祝福代替法律声明。上游用自动化工具
+    # 从源码树刮取许可证标识时，把这个散文词误当成了许可证名。
+    #
+    # 真实的第三方义务不按这个 token 理解，而是按各组件自己的 LICENSE 原文
+    # （2026-12-24 逐份核读，不是照抄常见说法）：
+    #   - SQLCipher（ZETETIC LLC）—— BSD 式再分发条款，源码与二进制分发均须
+    #     保留版权声明与免责声明（sqlcipher/LICENSE-sqlcipher）
+    #   - SQLite —— 公有领域（作者明示放弃版权，用一段祝福代替法律声明）
+    #   - libtomcrypt —— 双重许可：公有领域 **或** WTFPL-2.0
+    #     （sqlcipher/LICENSE-libtomcrypt 的 [LICENSE #1] 与 [LICENSE #2]）
+    #   - OpenSSL —— **Apache-2.0**，原文见 openssl-src 包内
+    #     `openssl/LICENSE.txt`。注意：那份原文**不含** LLVM exception，
+    #     不要按「Apache-2.0 WITH LLVM-exception」理解 —— 那是 LLVM 项目的
+    #     例外条款，OpenSSL 3.x 用的是纯 Apache-2.0。
+    #
+    # 上述组件都被**静态链接**进发布产物（`otool -L target/debug/sev` 只有
+    # libiconv 与 libSystem，无动态加密库依赖），因此署名义务落在本项目的
+    # 分发物上。完整清单见仓库根的 NOTICE。
     "blessing",
 ]
 confidence-threshold = 0.9

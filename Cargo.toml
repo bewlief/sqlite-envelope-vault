@@ -2,10 +2,26 @@
 name = "sqlite-envelope-vault"
 version = "0.1.0"
 edition = "2021"
-# 未发布到 crates.io；许可证由项目所有者后续决定。
+description = "SQLCipher 加密的 SQLite 数据库，配独立密钥元数据文件 vault.keys"
+license = "MIT"
+# 未发布到 crates.io。
+#
+# `repository` / `homepage` / `documentation` 仍缺：仓库尚未配置远端，
+# 地址未定。补齐后 `cargo package` 的元数据警告即消失。
 publish = false
-# MSRV / 包级 license 尚未声明：需在目标工具链实测与许可证政策评审后补齐。
-# 依赖许可证策略见 deny.toml；欠账记录见 docs/phase6-debts.md。
+#
+# MSRV 仍未声明，而且**不该凭猜写**。
+#
+# 依赖侧的下限可以从 manifest 读到：`rusqlite` 0.43 声明 `rust-version = 1.89.0`，
+# `libsqlite3-sys` 为 1.88.0（`cargo metadata` 实测）。但那是**依赖的下限**，
+# 不是本 crate 的实测 MSRV —— 本机只装了 1.99.1，从未在 1.89 上构建过。
+#
+# 写一个没实测过的数字有实际代价：`rust-version` 会让 cargo 在旧工具链上
+# **直接拒绝构建**，于是用户拿到的是「版本不够」而不是真正的编译错误，
+# 排查方向被带偏。宁可留空并在文档里记为欠账。
+#
+# 依赖许可证策略见 deny.toml；第三方署名义务见 NOTICE。
+exclude = ["/.idea/"]
 
 [lib]
 name = "sqlite_envelope_vault"

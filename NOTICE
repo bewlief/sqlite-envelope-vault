@@ -1,0 +1,86 @@
+第三方组件与署名
+================
+
+本项目的许可证是 MIT（见 LICENSE）。**但 MIT 不覆盖下面这些组件** ——
+它们各自受自己的条款约束，本文件列出其原文位置与义务要点。
+
+为什么必须列：加密后端是**静态链接**进发布产物的。
+`otool -L target/debug/sev` 只显示 `libiconv` 与 `libSystem.B.dylib`，
+没有任何动态加密库依赖 —— 也就是说 SQLCipher 与 OpenSSL 的机器码
+就在分发出去的那个可执行文件里，署名义务随之落在分发物上。
+
+以下每条都在 2026-12-24 对着依赖包内的 LICENSE **原文**核读，
+不是照抄常见说法或许可证网站摘要。
+
+------------------------------------------------------------------------
+SQLCipher 4.20.0
+------------------------------------------------------------------------
+来源：`sqlcipher-src` 420.0.0 包内 `sqlcipher/` 目录
+版权：Copyright (c) 2025, ZETETIC LLC
+条款：BSD 式再分发许可（`sqlcipher/LICENSE-sqlcipher`）
+义务：源码分发须保留上述版权声明、条件列表与免责声明；
+      二进制分发须在随附文档或材料中复现同样内容；
+      不得使用 ZETETIC LLC 及其贡献者的名义为衍生产品背书。
+
+------------------------------------------------------------------------
+SQLite 3.54.1
+------------------------------------------------------------------------
+来源：同上，随 SQLCipher amalgamation 一并编入
+条款：**公有领域** —— 作者 D. Richard Hipp 明示放弃版权。
+说明：SQLite 源码头部写的不是法律声明而是一段祝福
+      （"In place of a legal notice, here is a blessing"）。
+      `sqlcipher-src` 的 Cargo.toml 把这个词误当成了许可证标识，
+      于是产出 `... AND blessing AND ...` 这个无意义的 SPDX 表达式。
+      `deny.toml` 保留 `blessing` 条目只为让检查通过，
+      原因已在该文件内注明 —— 它**不是**一种许可证。
+
+------------------------------------------------------------------------
+OpenSSL 3.6.3
+------------------------------------------------------------------------
+来源：`openssl-src` 300.6.1 包内 `openssl/` 目录
+条款：**Apache License 2.0**（原文见包内 `openssl/LICENSE.txt`）
+注意：该原文**不含** LLVM exception。不要按
+      "Apache-2.0 WITH LLVM-exception" 理解 —— 那是 LLVM 项目的
+      例外条款，OpenSSL 3.x 用的是纯 Apache-2.0。
+义务：Apache-2.0 要求保留版权与许可声明，并在修改处标注。
+
+------------------------------------------------------------------------
+libtomcrypt 1.18.2（可能未参与最终构建）
+------------------------------------------------------------------------
+来源：`sqlcipher-src` 包内 `sqlcipher/LICENSE-libtomcrypt`
+条款：**双重许可** —— 公有领域 **或** WTFPL-2.0，由使用方二选一。
+状态：sqlcipher-src 把它作为「目标平台没有系统加密库时」的兜底后端。
+      本项目走 `bundled-sqlcipher-vendored-openssl`，
+      已实测 OpenSSL 被静态链接进产物；但**未验证** libtomcrypt
+      是否也一并被编入。若你分发的是静态链接产物，
+      按双重许可中较宽松的一支（公有领域）理解即可。
+
+------------------------------------------------------------------------
+Rust crate 依赖
+------------------------------------------------------------------------
+本项目直接依赖 109 个包（`cargo metadata` 实测），许可证全部落在
+`deny.toml` 的允许列表内。主要是 MIT、Apache-2.0 及其组合，
+另有少数需单独注意的：
+
+  - `subtle`            BSD-3-Clause
+  - `foldhash`          Zlib
+  - `csv` / `csv-core`  Unlicense/MIT
+  - `unicode-ident`     (MIT OR Apache-2.0) AND Unicode-3.0
+  - `r-efi`             MIT OR Apache-2.0 OR LGPL-2.1-or-later
+                        （三选一，取 MIT 或 Apache-2.0 即可避开 LGPL）
+  - `sqlcipher-src`     见上；其自身包装代码为 MIT
+
+复现这份清单：
+
+    cargo metadata --format-version 1 \
+      | python3 -c "import json,sys; [print(p['name'], p.get('license')) for p in json.load(sys.stdin)['packages']]"
+
+以及机器检查：
+
+    cargo deny check        # licenses + advisories + bans + sources
+
+------------------------------------------------------------------------
+trademark
+------------------------------------------------------------------------
+LICENSE 与本项目名称不构成对任何第三方商标的授权。
+SQLCipher 是 ZETETIC LLC 的商标；OpenSSL 是 OpenSSL Project 的商标。

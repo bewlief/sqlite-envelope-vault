@@ -8,11 +8,16 @@ SQLCipher 加密的 SQLite 数据库 + 独立密钥元数据文件（`vault.keys
 - [`docs/rust-vault-sqlcipher-envelope-design.md`](docs/rust-vault-sqlcipher-envelope-design.md) —— SQLCipher 架构方案 v1.1
 - [`docs/specs/vault-keys-format-v1.md`](docs/specs/vault-keys-format-v1.md) —— 冻结的 `vault.keys` v1 字节格式
 
-> **状态：可构建，全量测试通过。**
+> **状态：可构建，测试通过。**
 >
-> 2026-12-13 实测：`bash scripts/check.sh --full` 全绿，
-> `cargo test` 与 `cargo test --all-features` 各 **272 passed / 0 failed**
->（以 `scripts/check.sh --full` 的实时输出为准）。
+> 2026-12-24 在 macOS（rustc 1.99.1）实测：`cargo fmt --check`、
+> `cargo check --all-targets`、`cargo clippy --all-targets -- -D warnings`
+> （含 `--all-features`）、`cargo doc --no-deps` 全部通过；
+> `cargo test --no-fail-fast` **272 passed / 0 failed**。
+>
+> 未在本地复验的项见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 的「已知限制」
+> 与 [SECURITY.md](SECURITY.md) 的范围说明。
+> 测试数字以 `bash scripts/check.sh --full` 的实时输出为准，本文不手维护分解。
 
 ## 命令行工具 `sev`
 
@@ -48,8 +53,41 @@ sev -action=query  -db=<db> -password=<值> -sql=<语句|@文件> [-output=<结�
 - 详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)（构建/打包）与
   [docs/TESTING.md](docs/TESTING.md)（测试层级与 CLI E2E）。
 
+## 这个库**不**防什么
+
+加密库的文档里，这一节比功能列表重要。以下不在保护范围内：
+
+- **不防恶意或被篡改的可执行文件** —— 二进制被攻陷时，其中的密钥都不可信。
+- **不防内存转储与冷启动攻击** —— 解锁期间 DB_KEY 必然在进程内存中。
+  `Zeroizing` 保证的是「离开作用域时清零它拥有的缓冲区」，
+  **不**保证密钥从未被拷贝到别处。
+- **不提供硬件证明** —— 没有 TPM / Secure Enclave attestation。
+- **不保证断电持久性在所有平台成立** —— Windows 上的文件与目录同步原语
+  尚未实现与验证，相关路径显式返回 `Unsupported` 而非静默降级。
+- **不是多用户/多租户方案** —— 面向单机单用户。
+
+完整说明与漏洞报告方式见 [SECURITY.md](SECURITY.md)。
+
+## 许可证与署名
+
+- 本项目：**MIT**，见 [LICENSE](LICENSE)。
+- 第三方组件：加密后端（SQLCipher / SQLite / OpenSSL / libtomcrypt）是
+  **静态链接**进产物的，各自受自己的条款约束，清单与义务要点见
+  [NOTICE](NOTICE)。依赖许可证策略见 [deny.toml](deny.toml)。
+
+## 文档导航
+
+| 文件 | 是什么 |
+|---|---|
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 构建、打包、发布前检查、已知限制 |
+| [docs/TESTING.md](docs/TESTING.md) | 测试层级与 CLI E2E |
+| [docs/specs/vault-keys-format-v1.md](docs/specs/vault-keys-format-v1.md) | 冻结的 `vault.keys` v1 字节格式 |
+| [docs/phase6-debts.md](docs/phase6-debts.md) | 已记录但未完成的安全工作 |
+| [SECURITY.md](SECURITY.md) | 漏洞报告方式与保护范围 |
+| [HANDOFF.md](HANDOFF.md) | 进度与待办（工作文档） |
+| [design.md](design.md) | ⚠️ **历史文档**：描述已删除的旧自定义 VFS 架构 |
+| [VERIFICATION.md](VERIFICATION.md) | ⚠️ **历史文档**：旧架构的验证报告，不代表当前实现 |
+
 ---
 
 进度与待办见 [HANDOFF.md](HANDOFF.md)；阶段 6 欠账见 [docs/phase6-debts.md](docs/phase6-debts.md)。
-
-验证结果与已知缺口见 [VERIFICATION.md](VERIFICATION.md)。

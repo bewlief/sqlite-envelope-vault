@@ -1,0 +1,76 @@
+name: CI
+
+# 这个 workflow 是 `scripts/check.sh` 的自动化执行者。
+#
+# 为什么要有它：本仓库的门禁定义一直在 `scripts/check.sh` 里（这是对的 ——
+# 命令清单此前复述在两份文档里、没有任何东西执行，后果是 `cargo doc`
+# 漏在清单外很久没人发现）。但在加这个 workflow 之前，**GitHub 上没有任何
+# 东西会跑它**，于是「门禁通过」只发生在维护者自己的机器上。
+#
+# ⚠️ 未验证声明：这份 workflow 本身**没有在真实 CI 上跑过**
+# （仓库尚未配置远端）。里面的命令都是本地实测通过的，
+# 但 actions 版本、缓存行为、runner 环境没有经过验证。
+# 第一次推送后请盯一次运行结果。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: 质量门禁
+    # 选 macOS 而不是 ubuntu，理由有两条，都是实测依据而非偏好：
+    #   1. 本项目的 F_FULLFSYNC 路径、文件权限断言、flock 行为都只在
+    #      macOS 上被本地验证过（272 个测试全绿是在 macOS 上跑的）；
+    #   2. Linux 上能否全绿**未验证** —— 不要假设 `#[cfg(unix)]` 就等于
+    #      「Linux 也能过」。
+    # 代价：macOS runner 的计费倍率高于 Linux。
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存构建产物
+        # 不缓存的话每次都要从源码编 OpenSSL（Cargo.toml 记为约 10 分钟）。
+        uses: Swatinem/rust-cache@v2
+
+      - name: 快档门禁（fmt + clippy×2 + doc）
+        # 直接调用仓库自己的门禁脚本，不在 workflow 里重抄命令 ——
+        # 重抄就会漂移，那正是 check.sh 存在的理由。
+        run: bash scripts/check.sh
+
+      - name: 测试（默认特性）
+        # 刻意**不**跑 `cargo test --all-features`。
+        #
+        # 原因写在 Cargo.toml：启用 `keychain` 特性后，macOS 上会用真实的
+        # Keychain Services，测试会向钥匙串写入真实条目并可能弹出授权框。
+        # 在 CI 里那意味着一个可能挂起等授权的作业。
+        # runner 的钥匙串是临时的、销毁即消失，所以这不是安全问题，
+        # 是**可靠性**问题。`--all-features` 的 clippy 已在快档里跑过，
+        # 类型与 lint 层面的覆盖没有丢。
+        run: cargo test --no-fail-fast
+
+  # 单独一个 job：依赖策略失败不应该掩盖代码门禁的结果。
+  supply-chain:
+    name: 依赖许可证与公告
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 cargo-deny
+        # 不用第三方 install action，少一个供应链信任项；代价是慢几分钟。
+        run: cargo install cargo-deny --locked
+
+      - name: cargo deny check
+        # licenses + advisories + bans + sources 全跑。
+        # deny.toml 里的许可证策略此前只是「文档里写着要跑」，
+        # 这一步才让它真正有强制力。
+        run: cargo deny check
