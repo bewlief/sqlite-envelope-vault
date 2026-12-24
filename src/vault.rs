@@ -148,10 +148,22 @@ pub struct UnlockedVault {
 
 impl std::fmt::Debug for UnlockedVault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // **刻意手写而不是 derive**：`derive(Debug)` 会逐字段打印，而
-        // `db_key` 是 `Zeroizing<[u8; 32]>`，它的 Debug 会输出那 32 个字节 ——
-        // DB_KEY 就进了错误消息与日志。`Zeroizing` 保证的是「离开作用域清零」，
-        // 不是「不被打印」。
+        // **刻意手写而不是 derive。**
+        //
+        // 这里原先写的理由是「`db_key` 是 `Zeroizing<[u8; 32]>`，它的 Debug
+        // 会输出那 32 个字节」。**那条理由是错的**，2026-12-24 对着依赖源码
+        // 核实过：zeroize 1.9.2 的 `impl Debug for Zeroizing<Z>` 实现是
+        // `f.debug_struct("Zeroizing").finish_non_exhaustive()`
+        // （zeroize-1.9.2/src/lib.rs:586），只打印 `Zeroizing { .. }`，
+        // 不输出内容。也就是说 derive 本身并不会把 DB_KEY 打进日志。
+        //
+        // 手写仍然保留，但理由换成三条站得住的：
+        //   1. 不把「秘密不会被打印」押在第三方 crate 的 Debug 实现上 ——
+        //      那是别人的公开 API，行为可能随版本变化，而这条防线的代价是零；
+        //   2. `finish_non_exhaustive` 让「哪些字段允许进日志」成为一处显式的、
+        //      读代码就看得见的决定，而不是 derive 的默认全展开；
+        //   3. 与 `VaultDb` 的手写 Debug（src/db.rs）保持同一姿态 ——
+        //      那处也只报路径，不报连接内部状态。
         //
         // 所以这里只报路径与 UUID：可定位，且不含秘密。
         f.debug_struct("UnlockedVault")
