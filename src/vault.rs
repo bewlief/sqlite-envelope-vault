@@ -333,6 +333,46 @@ impl Vault {
     ///
     /// 数据库创建失败时会**删掉已写入的密钥文件**（§9.3 的要求），
     /// 不留「有钥无库」的孤儿。
+    ///
+    /// # 例子
+    ///
+    /// ```
+    /// use sqlite_envelope_vault::{RecoveryKey, Vault};
+    ///
+    /// # fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// // 每个示例用独立目录；先清掉上一次运行可能留下的残留，
+    /// // 否则 `create` 会按设计返回 AlreadyExists。
+    /// let dir = std::env::temp_dir().join(format!("sev-doctest-{}", std::process::id()));
+    /// let _ = std::fs::remove_dir_all(&dir);
+    /// std::fs::create_dir_all(&dir)?;
+    ///
+    /// let db = dir.join("demo.db");
+    /// let keys = dir.join("demo.keys");
+    /// let vault = Vault::new(&db, &keys);
+    ///
+    /// // 口令须 ≥ 12 字符；救灾码须 ≥ 16 字符（BIP-39 24 词远超）。
+    /// let recovery = RecoveryKey::generate_bip39_24_words();
+    /// let uuid = vault.create("correct-horse-battery", &recovery)?.vault_uuid();
+    ///
+    /// // 金库是**两个**文件，缺一不可。
+    /// assert!(db.exists(), "数据库文件应存在");
+    /// assert!(keys.exists(), "密钥文件应存在");
+    ///
+    /// // 主密码与救灾码打开的是同一个金库 —— 两个凭据槽包裹的是同一把 DB_KEY，
+    /// // 所以**最弱的那个凭据就是实际安全边界**。
+    /// // 每条语句结束即释放单实例锁，下一条才能重新打开。
+    /// assert_eq!(vault.unlock("correct-horse-battery")?.vault_uuid(), uuid);
+    /// assert_eq!(vault.unlock(&recovery)?.vault_uuid(), uuid);
+    ///
+    /// // 清理。注意锁文件也会留下，一并删掉。
+    /// for path in [&db, &keys, &dir.join("demo.db.lock")] {
+    ///     let _ = std::fs::remove_file(path);
+    /// }
+    /// let _ = std::fs::remove_dir(&dir);
+    /// # Ok(())
+    /// # }
+    /// # run().unwrap();
+    /// ```
     pub fn create(&self, password: &str, recovery: &str) -> Result<UnlockedVault, VaultError> {
         // 口令强度**先于一切**：它是最便宜的拒绝，而且拒绝时什么副作用都没产生。
         // 放在取锁之后也能对，但那时已经创建了一个锁文件 ——

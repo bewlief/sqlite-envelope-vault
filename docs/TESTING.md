@@ -14,8 +14,12 @@ bash scripts/check.sh --full   # 全档：加 test×2 + demo + sev -help（2-4 �
   `ln -sf ../../scripts/pre-commit .git/hooks/pre-commit`。
 - 工单关闭/发布前跑**全档**。
 - **测试数字不要手抄进文档**：以 `scripts/check.sh --full` 的实时输出为准。
-  最近一次（2026-12-13）：**272 passed / 0 failed**，默认与
-  `--all-features` 各一轮。
+  最近一次（2026-12-24，macOS / rustc 1.99.1）：**275 passed / 0 failed**
+  （含 3 个 doctest）。
+- ⚠️ `cargo test` **默认包含 doctest**，所以给公开 API 加示例会直接增加
+  门禁耗时。当前 `Vault::create` 那个端到端示例要跑 3 次 Argon2id
+  （64 MiB / 轮），单它一条约 **7 秒**；`--full` 跑两轮 test 就是约 14 秒。
+  加示例前请先掂量这笔开销，别把纯展示性的例子塞进门禁。
 
 ## 2. 测试层级
 
@@ -30,9 +34,16 @@ bash scripts/check.sh --full   # 全档：加 test×2 + demo + sev -help（2-4 �
 | CLI 契约 | `tests/sev_cli.rs`、`sev_cli_contract.rs` | create/退出码/弱口令/参数/披露/空格参数 |
 | CLI 输出 | `tests/sev_cli_output.rs` | CSV/JSON schema、零行、无列 `[]`、路径身份、半成品提示、触发器、多结果集拒绝 |
 | CLI show | `tests/sev_cli_show.rs` | 身份/结构、错误口令、截断库、check 拒绝 |
+| 文档测试 | `src/recovery.rs`、`src/vault.rs` 的 `///` 示例 | 救灾码生成↔校验往返、规范化与拒绝路径、create/unlock 端到端 |
 
 CLI 测试通过 `env!("CARGO_BIN_EXE_sev")` 驱动真实二进制；`cargo test`
 会先构建它。
+
+doctest 是**被执行的文档**：它写在公开 API 的 `///` 里，`cargo doc` 渲染、
+`cargo test` 运行。单独跑：`cargo test --doc`。它已经抓到一个真实问题 ——
+crate 根导出的 `VaultError` 是 `vault::VaultError`，而
+`RecoveryKey::validate_bip39_24_words` 返回的是 `error::VaultError`，
+两者同名不同型；写示例时才会撞上这个编译错误。
 
 ## 3. 运行方式
 

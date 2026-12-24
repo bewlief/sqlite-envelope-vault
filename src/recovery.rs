@@ -50,6 +50,22 @@ impl RecoveryKey {
     /// 生成 BIP-39 官方英文 24 词救灾码（空格分隔）。
     ///
     /// 256-bit 熵 + 8-bit SHA-256 校验和，与比特币生态的助记词完全兼容。
+    ///
+    /// # 例子
+    ///
+    /// ```
+    /// use sqlite_envelope_vault::RecoveryKey;
+    ///
+    /// let code = RecoveryKey::generate_bip39_24_words();
+    ///
+    /// // 生成的码必须能过自己的校验。这条不是形式检查：若生成侧与校验侧
+    /// // 的校验和算法不一致，用户会拿到一个**解不开**的恢复槽，
+    /// // 而要到将来真正需要救灾时才暴露。
+    /// RecoveryKey::validate_bip39_24_words(&code).expect("生成的救灾码必须自校验通过");
+    ///
+    /// // 24 个单词，空格分隔。
+    /// assert_eq!(code.split(' ').count(), 24);
+    /// ```
     pub fn generate_bip39_24_words() -> String {
         let mut entropy = Zeroizing::new([0u8; ENTROPY_BYTES]);
         rand::rngs::OsRng.fill_bytes(&mut *entropy);
@@ -60,6 +76,38 @@ impl RecoveryKey {
     /// 校验英文 24 词救灾码的词表合法性与校验和。
     ///
     /// 输入会被规范化：转小写并压缩多余空白，因此大小写与换行不影响结果。
+    ///
+    /// # 例子
+    ///
+    /// ```
+    /// use sqlite_envelope_vault::{RecoveryKey, error::VaultError};
+    ///
+    /// // ⚠️ 导入的是 `error::VaultError`，**不是** crate 根的那个。
+    /// // 两者同名但是不同类型：crate 根再导出的是 `vault::VaultError`
+    /// // （见 lib.rs 的说明），而本方法返回的是 `error::VaultError`。
+    /// // 写错会得到一个「variant 不存在」的编译错误，而不是运行时惊喜。
+    ///
+    /// let code = RecoveryKey::generate_bip39_24_words();
+    ///
+    /// // 大小写与多余空白不影响结果 —— 用户手抄时常带换行。
+    /// let messy = code.to_uppercase().replace(' ', "  ");
+    /// RecoveryKey::validate_bip39_24_words(&messy).expect("规范化后应通过");
+    ///
+    /// // 词数不对直接拒，且不消耗任何 KDF 时间。
+    /// let err = RecoveryKey::validate_bip39_24_words("abandon abandon abandon").unwrap_err();
+    /// assert!(matches!(err, VaultError::InvalidRecoveryKey(_)), "实际是 {err:?}");
+    ///
+    /// // 词不在词表里同样被拒。
+    /// let words: Vec<&str> = code.split(' ').collect();
+    /// let mut not_a_word = words.clone();
+    /// not_a_word[0] = "zzzzz";
+    /// assert!(RecoveryKey::validate_bip39_24_words(&not_a_word.join(" ")).is_err());
+    /// ```
+    ///
+    /// 校验和（末 8 bit）会捕获单个单词的手误与相邻字符错位 —— 那是救灾码
+    /// 最主要的损坏来源。这里不在示例里演示它：改一个词之后校验和偶然仍然
+    /// 吻合的概率是 1/256，写成断言就是一条每 256 次红一次的 flaky 测试。
+    /// 校验和的行为由 `tests/` 里的确定性用例覆盖。
     pub fn validate_bip39_24_words(phrase: &str) -> Result<()> {
         let normalized = Self::normalize(phrase);
         let words: Vec<&str> = normalized.split(' ').collect();
