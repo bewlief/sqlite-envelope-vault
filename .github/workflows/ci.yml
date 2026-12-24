@@ -7,10 +7,15 @@ name: CI
 # 漏在清单外很久没人发现）。但在加这个 workflow 之前，**GitHub 上没有任何
 # 东西会跑它**，于是「门禁通过」只发生在维护者自己的机器上。
 #
-# ⚠️ 未验证声明：这份 workflow 本身**没有在真实 CI 上跑过**
-# （仓库尚未配置远端）。里面的命令都是本地实测通过的，
-# 但 actions 版本、缓存行为、runner 环境没有经过验证。
-# 第一次推送后请盯一次运行结果。
+# ⚠️ 验证状态（2026-12-24）：这份 workflow **仍然没有在真实 CI 上成功跑完过**。
+#
+# 已经发生过的事：推送到 main 后触发了两次（run 51484370428，attempt 1 与 2），
+# 两次都是两个 job 排队等 `macos-latest`，`runner_name` 始终为空，
+# 15 分钟后被取消，**没有任何 step 执行**。所以那两次既不是绿灯也不是红灯 ——
+# 是「没跑」。据此把 runner 换成了 ubuntu-latest（理由见 gate job 的注释）。
+#
+# 里面的命令都在本地实测通过，但 actions 版本、缓存行为、runner 环境、
+# 以及**测试在 Linux 上的表现**都还没有真实证据。
 
 on:
   push:
@@ -24,13 +29,24 @@ env:
 jobs:
   gate:
     name: 质量门禁
-    # 选 macOS 而不是 ubuntu，理由有两条，都是实测依据而非偏好：
-    #   1. 本项目的 F_FULLFSYNC 路径、文件权限断言、flock 行为都只在
-    #      macOS 上被本地验证过（272 个测试全绿是在 macOS 上跑的）；
-    #   2. Linux 上能否全绿**未验证** —— 不要假设 `#[cfg(unix)]` 就等于
-    #      「Linux 也能过」。
-    # 代价：macOS runner 的计费倍率高于 Linux。
-    runs-on: macos-latest
+    # 2026-12-24：从 `macos-latest` 改成 `ubuntu-latest`。
+    #
+    # 原因是**供给**，不是偏好。原先选 macOS 的理由是「测试只在 macOS 上
+    # 验证过」，那个理由对代码正确性成立；但实际跑起来，两次 run 里两个
+    # job 的 `runner_name` 始终为空，排队 15 分钟后被取消，**一行代码都没
+    # 执行**（见 run 51484370428）。Linux runner 充足，几乎立即分配。
+    #
+    # ⚠️ 代价必须写清楚：本项目的测试**只在 macOS 上验证过**，Linux 能否
+    # 全绿未知。不要假设 `#[cfg(unix)]` 就等于「Linux 也能过」。已知的
+    # 平台相关点：
+    #   - `full_sync`（F_FULLFSYNC）是 `#[cfg(target_os = "macos")]`，
+    #     在 Linux 上不参与编译 —— 那条持久化路径在 CI 上等于没被覆盖；
+    #   - `keys_store_atomic.rs` 的只读目录与权限断言，在非 root 用户下
+    #     行为可能与 macOS 不同。
+    #
+    # 所以这一轮的价值不只是「绿不绿」：如果 Linux 上有断言挂了，那正是
+    # 「文档声称跨平台、实际只在单机验证过」的地方，越早知道越好。
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +77,9 @@ jobs:
   # 单独一个 job：依赖策略失败不应该掩盖代码门禁的结果。
   supply-chain:
     name: 依赖许可证与公告
-    runs-on: macos-latest
+    # 同上：macOS runner 分配不出来。这个 job 只跑 cargo-deny，
+    # 与平台无关，换 Linux 没有任何语义损失。
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
