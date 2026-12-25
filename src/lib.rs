@@ -26,6 +26,9 @@
 //! 只有 `Closed` 与 `Unlocked` 两个状态，没有「部分解锁」：
 //!
 //! - [`Vault::create`] / [`Vault::unlock`] 返回 [`UnlockedVault`]；
+//! - [`Vault::unlock_read_only`] 返回同样类型的句柄，但数据库以
+//!   `SQLITE_OPEN_READ_ONLY` 打开，且凭据轮换被拒 —— 只读句柄上
+//!   **没有任何能落盘的路径**（数据库页由连接拦，vault.keys 由句柄标志拦）；
 //! - [`UnlockedVault::lock`] **消耗** `self`，连接随之关闭，
 //!   DB_KEY 由 `Zeroizing` 清零；
 //! - `Closed` 态下调不到需要 DB_KEY 的方法 —— 那个类型根本不存在。
@@ -70,6 +73,7 @@ pub mod hardware;
 mod instance_lock;
 pub mod keys_file;
 pub mod keys_store;
+pub mod readonly;
 pub mod recovery;
 pub mod vault;
 
@@ -87,3 +91,6 @@ pub use recovery::RecoveryKey;
 // 在那之前这里导出的是 `vault_legacy::Vault` 与 `error::VaultError`，
 // 于是「交付出去的库」的公开 API 一直是旧的那一套。
 pub use vault::{UnlockedVault, Vault, VaultError};
+// 只读句柄与 `UnlockedVault` 并列导出：它是**另一个类型**，不是同一个类型的
+// 只读版本。只读由类型保证，所以它上面没有 change_password / reset_recovery。
+pub use readonly::ReadOnlyVault;

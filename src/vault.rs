@@ -57,6 +57,7 @@ use crate::keys_file::{
     SLOT_ID_PASSWORD, SLOT_ID_RECOVERY, SLOT_VERSION_1, WRAPPED_LEN,
 };
 use crate::keys_store::{KeysStore, KeysStoreError};
+use crate::readonly::{Authenticated, ReadOnlyVault};
 
 /// 应用 schema 版本，写进库内 `vault_identity` 表并在解锁时比对。
 ///
@@ -489,6 +490,54 @@ impl Vault {
     /// - [`VaultError::AuthenticationFailed`]：没有槽能被这份凭据解开；
     /// - [`VaultError::Db`]：身份错配，或数据库打不开。
     pub fn unlock(&self, credential: &str) -> Result<UnlockedVault, VaultError> {
+        let authed = self.authenticate(credential)?;
+        let db = VaultDb::open(&self.db_path, &authed.db_key, &authed.identity)?;
+        Ok(UnlockedVault {
+            vault: self.clone(),
+            db,
+            db_key: authed.db_key,
+            vault_uuid: authed.vault_uuid,
+            instance_lock: authed.instance_lock,
+        })
+    }
+
+    /// 以**只读**方式解锁，供只读查看器一类调用方使用。
+    ///
+    /// 认证过程与 [`Vault::unlock`] **完全相同** —— 同样的单实例锁、同样的
+    /// 槽遍历、同样的认证码校验。差别只有两处：
+    ///
+    /// 1. 数据库以 `SQLITE_OPEN_READ_ONLY` 打开，写语句被 SQLite 拒绝；
+    /// 2. 返回的是 [`ReadOnlyVault`] 而**不是** [`UnlockedVault`]，所以
+    ///    `change_password` / `reset_recovery` 这两个写 vault.keys 的入口
+    ///    在这个句柄上**根本不存在**，调用它们会编译失败。
+    ///
+    /// 只读因此是类型的性质，而不是运行期检查。
+    ///
+    /// # 错误
+    ///
+    /// 与 [`Vault::unlock`] 相同。
+    pub fn unlock_read_only(&self, credential: &str) -> Result<ReadOnlyVault, VaultError> {
+        let authed = self.authenticate(credential)?;
+        let db = VaultDb::open_read_only(&self.db_path, &authed.db_key, &authed.identity)?;
+        Ok(ReadOnlyVault::new(
+            self.clone(),
+            db,
+            authed.db_key,
+            authed.vault_uuid,
+            authed.instance_lock,
+        ))
+    }
+
+    /// §9.1 `Closed → Unlocked` 的**前八步**：取实例锁 → 读密钥文件 →
+    /// 解析结构 → 解包 DB_KEY → 验头部认证码 → 构造身份。
+    ///
+    /// [`Vault::unlock`] 与 [`Vault::unlock_read_only`] 共用；两者只在
+    /// 「第九步用哪种标志打开数据库」和「装配成哪种句柄」上分岔。
+    ///
+    /// **刻意不把这段复制两份**：复制出来的两份会随时间漂移，而漂移的结果
+    /// 总是「其中一条路径悄悄少了一次校验」。只读不是降低校验的理由，
+    /// 它只改变连接的写能力。
+    fn authenticate(&self, credential: &str) -> Result<Authenticated, VaultError> {
         // §9：打开数据库前取单实例锁。放在读密钥文件之前，
         // 这样「两个实例同时解锁」时只有一个能走到解包那一步。
         let instance_lock = InstanceLock::acquire(&self.db_path)?;
@@ -512,19 +561,15 @@ impl Vault {
         file.verify_header_mac(&bytes, &db_key)
             .map_err(|_| VaultError::AuthenticationFailed)?;
 
-        let identity = VaultIdentity {
-            vault_uuid: file.vault_uuid,
-            format_version: DB_FORMAT_VERSION,
-            schema_version: APP_SCHEMA_VERSION,
-        };
-        let db = VaultDb::open(&self.db_path, &db_key, &identity)?;
-
-        Ok(UnlockedVault {
-            vault: self.clone(),
-            db,
+        Ok(Authenticated {
+            instance_lock,
             db_key,
             vault_uuid: file.vault_uuid,
-            instance_lock,
+            identity: VaultIdentity {
+                vault_uuid: file.vault_uuid,
+                format_version: DB_FORMAT_VERSION,
+                schema_version: APP_SCHEMA_VERSION,
+            },
         })
     }
 }

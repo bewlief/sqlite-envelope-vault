@@ -212,7 +212,7 @@ impl VaultDb {
         db_key: &[u8; DB_KEY_LEN],
         identity: &VaultIdentity,
     ) -> Result<Self, DbError> {
-        let conn = open_with_raw_key(path, db_key, true)?;
+        let conn = open_with_raw_key(path, db_key, OpenMode::Create)?;
         conn.execute_batch(CREATE_IDENTITY_TABLE)?;
         conn.execute(WRITE_IDENTITY, identity_row(identity))?;
         Ok(Self { conn })
@@ -234,7 +234,44 @@ impl VaultDb {
         if !path.exists() {
             return Err(DbError::DatabaseMissing);
         }
-        let conn = open_with_raw_key(path, db_key, false)?;
+        let conn = open_with_raw_key(path, db_key, OpenMode::ReadWrite)?;
+        let found = read_identity(&conn)?;
+        if &found != expected {
+            return Err(DbError::IdentityMismatch { found });
+        }
+        Ok(Self { conn })
+    }
+
+    /// 以**只读**方式打开一个已验证身份的库。
+    ///
+    /// 与 [`VaultDb::open`] 的差别只在 SQLite 打开标志：这里是
+    /// `SQLITE_OPEN_READ_ONLY`，因此任何写语句都会被 SQLite 拒绝，
+    /// 而不是靠调用方自觉不去写。只读查看器走这条路径。
+    ///
+    /// 身份校验**照旧是打开过程的一部分**，不是可选项 —— 只读不等于
+    /// 「随便开个连接看看」。理由同 [`VaultDb::open`]：一条不校验身份的路径
+    /// 是可以被忘记校验的路径。
+    ///
+    /// # 边界
+    ///
+    /// 只读连接无法创建伴生文件。若库处于 WAL 模式且 `-shm` 不存在
+    /// （例如上一个写进程已干净退出），SQLite 会拒绝打开并报
+    /// [`DbError::Sqlite`]。本 crate 不设置 `journal_mode`（默认 DELETE），
+    /// 所以这条边界只在调用方自行改过 journal 模式时才可能碰到。
+    ///
+    /// # 错误
+    ///
+    /// 见 [`DbError`]。与 [`VaultDb::open`] 相同的错误集合，外加只读打开
+    /// 特有的伴生文件限制。
+    pub fn open_read_only(
+        path: &Path,
+        db_key: &[u8; DB_KEY_LEN],
+        expected: &VaultIdentity,
+    ) -> Result<Self, DbError> {
+        if !path.exists() {
+            return Err(DbError::DatabaseMissing);
+        }
+        let conn = open_with_raw_key(path, db_key, OpenMode::ReadOnly)?;
         let found = read_identity(&conn)?;
         if &found != expected {
             return Err(DbError::IdentityMismatch { found });
@@ -254,11 +291,32 @@ impl VaultDb {
     }
 }
 
+/// 数据库以何种模式打开。
+///
+/// 三种模式互斥，所以是 enum 而不是 `create: bool` + `read_only: bool`：
+/// 两个 bool 会造出「既 create 又 read_only」这种没有意义的组合，而编译器
+/// 不会拦。enum 让那种组合根本无法表达。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    /// 建库：读写 + CREATE。只有 [`VaultDb::create`] 用。
+    Create,
+    /// 打开既有库，读写。[`VaultDb::open`] 用。
+    ReadWrite,
+    /// 打开既有库，只读。[`VaultDb::open_read_only`] 用。
+    ///
+    /// 只读是**连接层的事实**，不是调用方的自觉：SQLite 会拒绝写语句，
+    /// 所以即使上层把连接漏给了不该写的代码，写入也落不了盘。
+    ReadOnly,
+}
+
 /// 用 SQLCipher Raw Key 语法打开数据库。
 ///
 /// 这是全 crate 唯一调用 `Connection::open_with_flags` 的地方（§8.1）。
-/// `create` 带 CREATE 标志，`open` 只带 READ_WRITE —— 后者保证
-/// 「数据库文件不存在」不会在失败的 unlock 里被静默新建。
+/// 三种模式各自带哪些标志见 [`OpenMode`]；除 `Create` 外都**不带 CREATE**，
+/// 保证「数据库文件不存在」不会在失败的 unlock 里被静默新建。
+///
+/// 无论哪种模式，Raw Key 语法与调用方的身份校验都照旧 —— 只读不是绕过
+/// §4.2/§4.3 的理由，它只改变连接的写能力。
 ///
 /// 设密钥那一步的错误一律折叠成 [`DbError::RawKeyRejected`]，不携带
 /// `rusqlite::Error` —— 理由见模块文档：rusqlite 与 SQLite 都会把 SQL 原文
@@ -266,19 +324,20 @@ impl VaultDb {
 fn open_with_raw_key(
     path: &Path,
     db_key: &[u8; DB_KEY_LEN],
-    create: bool,
+    mode: OpenMode,
 ) -> Result<Connection, DbError> {
-    let flags = if create {
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+    let flags = match mode {
+        OpenMode::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        OpenMode::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE,
+        OpenMode::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
     };
     let conn = Connection::open_with_flags(path, flags)?;
 
     // 数据库文件与 vault.keys 一样是敏感资产。SQLite 按 umask 创建
-    // （通常是 0644），这里在 create 之后显式收紧到 0600。
+    // （通常是 0644），这里在创建之后显式收紧到 0600。
+    // 只有真正会创建文件的模式才需要这一步。
     #[cfg(unix)]
-    if create {
+    if mode == OpenMode::Create {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(DbError::Permissions)?;
