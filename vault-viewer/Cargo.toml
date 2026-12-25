@@ -1,0 +1,49 @@
+[package]
+name = "vault-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "信封加密 SQLite 数据库的只读查看客户端"
+license = "MIT"
+publish = false
+
+# 只读查看客户端。**只依赖库的公开 API**：不碰密钥材料、不自己开库、
+# 不走 `Connection::open_with_flags`。
+#
+# 这条边界是这个 crate 存在的全部意义 —— 信封加密的实现细节留在
+# `sqlite-envelope-vault` 里，客户端只调 `Vault::unlock_read_only()`
+# 拿一个 `ReadOnlyVault`，再用它的只读连接查数据。
+#
+# 只读由**类型**保证：`ReadOnlyVault` 上没有 `change_password` /
+# `reset_recovery`，所以这个 crate 写不出「改密码」那条路径。
+[dependencies]
+sqlite-envelope-vault = { path = ".." }
+
+# 客户端要写 SQL（列对象、读行），所以直接依赖 rusqlite 拿 `Row` 等类型。
+#
+# ⚠️ **版本必须与库一致**（当前 0.43）。不一致时
+# `ReadOnlyVault::connection()` 返回的 `&rusqlite::Connection` 会是另一个
+# 类型，编译直接失败。这算是好事：错配在编译期暴露，而不是运行期行为诡异。
+#
+# 不带任何 feature：SQLCipher 与 vendored OpenSSL 由库那边启用，cargo 会在
+# 依赖图里合并 feature。这里重复声明只会多一处要维护的地方。
+rusqlite = "0.43"
+
+# Rune —— 原生 GPU 渲染的 Rust UI 框架（anomalyco/rune）。
+#
+# ⚠️ **这不是 crates.io 上那个 `rune`。**
+#
+# 2026-12-25 记录一次真实混淆：crates.io 的 `rune 0.14` 是一门**嵌入式脚本
+# 语言**（rune-rs/rune）；本项目要的是 `~/xcodes/rustc/rune` 这个 **UI 框架**
+# （v0.0.1，未发布，无 git tag）。同名不同物。曾经误加过 `rune = "0.14"`。
+#
+# # 为什么是 path 依赖
+#
+# 它没发布到 crates.io，也没有 tag，所以只能按路径引。
+#
+# # 代价（明确接受）
+#
+# 这条路径在**本仓库之外**。别人只克隆 `sqlite-envelope-vault` 时
+# `vault-viewer` **构建不了** —— 库本身不受影响（`default-members = ["."]`，
+# 根目录的 build/test/clippy 都不碰这个 crate）。
+# 这是 2026-12-25 明确选定的取舍（选项 A），不是疏忽。
+rune = { path = "../../rune/crates/rune" }

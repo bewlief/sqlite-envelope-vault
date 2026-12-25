@@ -1,3 +1,24 @@
+[workspace]
+# 只读查看器客户端放在 `vault-viewer/`，是**独立目录里的独立 crate**。
+#
+# # 为什么用 workspace 而不是各管各的
+#
+# 客户端 path 依赖本库，而本库的 `rusqlite` 带
+# `bundled-sqlcipher-vendored-openssl` —— 从源码编 OpenSSL 是**十分钟量级**
+# （见下方 rusqlite 依赖处的说明）。独立 crate 会有自己的 `target/`，
+# 于是把整条加密依赖链重编一遍。workspace 共享同一个 `target/`，
+# 这笔开销只付一次。
+#
+# # 为什么 default-members 只含根包
+#
+# CI 跑的是 `cargo test --no-fail-fast`（.github/workflows/ci.yml:77）。
+# 不设 `default-members` 的话，在根目录跑它会**连带构建并测试客户端**，
+# 那等于让客户端的改动有机会弄红信封加密库的 CI —— 正是「不干扰既有代码」
+# 要避免的。设成只含根包后，根目录的 `cargo test` 行为与加 workspace
+# 之前一致；要测客户端得显式 `cargo test -p vault-viewer`。
+members = ["vault-viewer"]
+default-members = ["."]
+
 [package]
 name = "sqlite-envelope-vault"
 version = "0.1.0"
