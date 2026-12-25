@@ -45,9 +45,35 @@ sev -action=query  -db=<db> -password=<值> -sql=<语句|@文件> [-output=<结�
 **退出码**：`0` 成功（含 `-help`） / `1` 用法错误 / `2` 认证失败 /
 `3` 文件问题 / `4` SQL 失败。
 
+## 只读查看客户端 `vault-viewer`
+
+`vault-viewer/` 是**独立目录里的独立 crate**，只依赖本库的公开 API：
+不碰密钥材料、不自己开库、不走 `Connection::open_with_flags`。
+
+```bash
+echo '<凭据>' | cargo run -p vault-viewer -- -db=aa.db -keys=aa.keys
+```
+
+它列出库里的用户对象。**只读由类型保证**：`Vault::unlock_read_only()`
+返回 [`ReadOnlyVault`](src/readonly.rs)，那个类型上没有
+`change_password` / `reset_recovery`，也没有任何写数据库的方法 ——
+写路径不是被禁止，是不存在。
+
+凭据从标准输入读，不走 argv（argv 在 `ps` 里对所有用户可见）。
+退出码与 `sev` 一致：`0` 成功 / `1` 用法 / `2` 认证 / `3` 文件。
+
+> ⚠️ 根目录的 `cargo test` **不覆盖**这个 crate（`default-members = ["."]`，
+> 见根 `Cargo.toml`）。这是有意的：客户端的改动不该有机会弄红信封加密库的
+> CI。要测它得显式 `cargo test -p vault-viewer`。
+
+开发过程中遇到的问题、根因与修法记在
+[docs/vault-viewer-issues.md](docs/vault-viewer-issues.md) —— 含一条**未解决**的
+（窗口失焦后元素消失）和几条只有靠出图或并行测试才能发现的缺陷。
+
 ## 构建、打包与测试
 
 - 构建：`cargo build --bin sev` / `cargo build --release --bin sev`
+- 客户端：`cargo build -p vault-viewer`
 - 安装：`cargo install --path . --bin sev`（`publish = false`，未发布）
 - 质量门禁：`bash scripts/check.sh`（快档）/ `bash scripts/check.sh --full`（全档）
 - 详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)（构建/打包）与
@@ -81,6 +107,7 @@ sev -action=query  -db=<db> -password=<值> -sql=<语句|@文件> [-output=<结�
 |---|---|
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 构建、打包、发布前检查、已知限制 |
 | [docs/TESTING.md](docs/TESTING.md) | 测试层级与 CLI E2E |
+| [docs/vault-viewer-issues.md](docs/vault-viewer-issues.md) | `vault-viewer` 开发问题记录（含一条未解决） |
 | [docs/specs/vault-keys-format-v1.md](docs/specs/vault-keys-format-v1.md) | 冻结的 `vault.keys` v1 字节格式 |
 | [docs/phase6-debts.md](docs/phase6-debts.md) | 已记录但未完成的安全工作 |
 | [SECURITY.md](SECURITY.md) | 漏洞报告方式与保护范围 |

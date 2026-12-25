@@ -3,6 +3,10 @@
 本文件描述 `sev` 二进制的构建、安装与发布前检查。测试流程见
 [TESTING.md](TESTING.md)；阶段 6 欠账见 [phase6-debts.md](phase6-debts.md)。
 
+`vault-viewer` 客户端是**另一个 crate**（`vault-viewer/`），不在本文件范围内；
+它开发过程中遇到的问题、根因与修法见
+[vault-viewer-issues.md](vault-viewer-issues.md)。
+
 所有命令都在仓库根执行。
 
 ## 1. 环境

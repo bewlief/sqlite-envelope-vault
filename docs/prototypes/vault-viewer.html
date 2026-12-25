@@ -1,0 +1,1723 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>信封数据库查看器</title>
+<meta name="claude:search" content="信封加密 SQLite 数据库只读查看器的界面原型。包含解锁页（选择 .db 文件、派生 .keys 路径、输入凭据）与浏览页（左侧对象树、右侧表定义与数据网格）。用于评审解锁流程、只读标识、NULL/BLOB 等取值呈现方式，以及认证失败等错误状态的文案。深色与浅色双主题。">
+<style>
+/* ===========================================================================
+   布局概念：三段式仪表壳 —— 顶部身份条 / 左侧对象树 / 右侧定义与数据。
+   解锁态收敛为单列面板。全部颜色与字号走下面的令牌，组件内不写字面色值。
+   ======================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* -- 表面与线条 ------------------------------------------------------- */
+  --bg:          #15171b;
+  --surface:     #1c1f25;
+  --surface-2:   #23272e;
+  --surface-3:   #2b3038;
+  --line:        #313742;
+  --line-2:      #414957;
+
+  /* -- 文本 ------------------------------------------------------------- */
+  --fg:          #e7e9ed;
+  --fg-2:        #9ba3b0;
+  --fg-3:        #6d7683;
+
+  /* -- 主强调：黄铜。血缘取自项目前端规则里的示例令牌 #d59a52 ---------- */
+  --brass:       #d59a52;
+  --brass-2:     #eeb877;
+  --brass-ink:   #2a1d0c;
+  --brass-wash:  rgba(213, 154, 82, 0.12);
+
+  /* -- 语义色（与强调色分离，各自表意）---------------------------------- */
+  --ok:          #62ad84;
+  --ok-wash:     rgba(98, 173, 132, 0.13);
+  --warn:        #d9a441;
+  --warn-wash:   rgba(217, 164, 65, 0.13);
+  --crit:        #dd6f5e;
+  --crit-wash:   rgba(221, 111, 94, 0.13);
+  --info:        #74a2c8;
+  --info-wash:   rgba(116, 162, 200, 0.13);
+
+  /* -- SQL 语法着色 ----------------------------------------------------- */
+  --syn-kw:      #7fa9d0;
+  --syn-type:    #d59a52;
+  --syn-str:     #8fbf9f;
+  --syn-num:     #d9a441;
+  --syn-cmt:     #6d7683;
+
+  /* -- 字体 ------------------------------------------------------------- */
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+             "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+               "Liberation Mono", monospace;
+
+  /* -- 字号阶梯 --------------------------------------------------------- */
+  --fs-micro: 11px;   /* 仪表刻字：全大写 + 字距 */
+  --fs-xs:    12px;
+  --fs-sm:    13px;
+  --fs-md:    14px;
+  --fs-lg:    17px;
+  --fs-xl:    22px;
+
+  /* -- 间距阶梯 --------------------------------------------------------- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+
+  --radius-s: 4px;
+  --radius-m: 7px;
+  --radius-l: 11px;
+
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+
+  padding-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
+  padding-inline: max(16px, env(safe-area-inset-left, 0px))
+                      max(16px, env(safe-area-inset-right, 0px));
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg:          #eef0f3;
+    --surface:     #ffffff;
+    --surface-2:   #f4f5f8;
+    --surface-3:   #e7eaef;
+    --line:        #dbdfe6;
+    --line-2:      #bfc6d1;
+    --fg:          #1b1e24;
+    --fg-2:        #565e6b;
+    --fg-3:        #838b98;
+    --brass:       #8f5f18;
+    --brass-2:     #744c10;
+    --brass-ink:   #fff8ee;
+    --brass-wash:  rgba(143, 95, 24, 0.10);
+    --ok:          #2c7a52;
+    --ok-wash:     rgba(44, 122, 82, 0.11);
+    --warn:        #8a6612;
+    --warn-wash:   rgba(138, 102, 18, 0.11);
+    --crit:        #b03e2d;
+    --crit-wash:   rgba(176, 62, 45, 0.10);
+    --info:        #2f6288;
+    --info-wash:   rgba(47, 98, 136, 0.10);
+    --syn-kw:      #2f6288;
+    --syn-type:    #8f5f18;
+    --syn-str:     #2c7a52;
+    --syn-num:     #8a6612;
+    --syn-cmt:     #838b98;
+    --shadow-pop:  0 12px 32px rgba(24, 28, 36, 0.16), 0 2px 8px rgba(24, 28, 36, 0.08);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg:          #15171b;
+  --surface:     #1c1f25;
+  --surface-2:   #23272e;
+  --surface-3:   #2b3038;
+  --line:        #313742;
+  --line-2:      #414957;
+  --fg:          #e7e9ed;
+  --fg-2:        #9ba3b0;
+  --fg-3:        #6d7683;
+  --brass:       #d59a52;
+  --brass-2:     #eeb877;
+  --brass-ink:   #2a1d0c;
+  --brass-wash:  rgba(213, 154, 82, 0.12);
+  --ok:          #62ad84;
+  --ok-wash:     rgba(98, 173, 132, 0.13);
+  --warn:        #d9a441;
+  --warn-wash:   rgba(217, 164, 65, 0.13);
+  --crit:        #dd6f5e;
+  --crit-wash:   rgba(221, 111, 94, 0.13);
+  --info:        #74a2c8;
+  --info-wash:   rgba(116, 162, 200, 0.13);
+  --syn-kw:      #7fa9d0;
+  --syn-type:    #d59a52;
+  --syn-str:     #8fbf9f;
+  --syn-num:     #d9a441;
+  --syn-cmt:     #6d7683;
+  --shadow-pop:  0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+/* ===========================================================================
+   基础
+   ======================================================================== */
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select { font: inherit; color: inherit; }
+
+:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+  border-radius: var(--radius-s);
+}
+
+.mono { font-family: var(--font-mono); }
+
+/* 仪表刻字：全大写 + 字距。这是本界面最主要的「仪器感」来源。 */
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--fg-3);
+}
+
+.num { font-variant-numeric: tabular-nums; }
+
+/* ===========================================================================
+   通用控件
+   ======================================================================== */
+
+.btn {
+  display: inline-flex; align-items: center; gap: var(--sp-2);
+  padding: 7px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-m);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: background 120ms, border-color 120ms;
+}
+.btn:hover  { background: var(--surface-3); border-color: var(--fg-3); }
+.btn:active { transform: translateY(1px); }
+.btn[disabled] { opacity: 0.45; cursor: not-allowed; }
+.btn[disabled]:hover { background: var(--surface-2); border-color: var(--line-2); }
+
+.btn-primary {
+  background: var(--brass);
+  border-color: var(--brass);
+  color: var(--brass-ink);
+  font-weight: 600;
+}
+.btn-primary:hover  { background: var(--brass-2); border-color: var(--brass-2); }
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg-2);
+  padding: 5px 9px;
+}
+.btn-ghost:hover { background: var(--surface-3); color: var(--fg); border-color: transparent; }
+
+.field {
+  width: 100%;
+  padding: 9px 11px;
+  background: var(--bg);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-m);
+  font-size: var(--fs-sm);
+}
+.field:hover    { border-color: var(--fg-3); }
+.field:focus    { border-color: var(--brass); outline: none; box-shadow: 0 0 0 3px var(--brass-wash); }
+
+/* 徽章 */
+.badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  letter-spacing: 0.05em;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.badge-ok   { color: var(--ok);   border-color: var(--ok);   background: var(--ok-wash); }
+.badge-crit { color: var(--crit); border-color: var(--crit); background: var(--crit-wash); }
+.badge-brass{ color: var(--brass);border-color: var(--brass);background: var(--brass-wash); }
+
+.dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+
+/* ===========================================================================
+   外壳
+   ======================================================================== */
+
+.app {
+  max-width: 1440px;
+  margin-inline: auto;
+}
+
+/* --- 顶部身份条 -------------------------------------------------------- */
+
+.ident-bar {
+  display: flex; align-items: center; gap: var(--sp-4);
+  flex-wrap: wrap;
+  padding-block: var(--sp-3);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  position: sticky;
+  top: env(safe-area-inset-top, 0px);
+  z-index: 20;
+}
+
+.ident-mark {
+  display: flex; align-items: center; gap: var(--sp-2);
+  font-weight: 600; font-size: var(--fs-md);
+  letter-spacing: -0.01em;
+}
+
+.ident-mark svg { color: var(--brass); flex: none; }
+
+.ident-spacer { flex: 1 1 auto; min-width: var(--sp-4); }
+
+.ident-meta {
+  display: flex; align-items: center; gap: var(--sp-4);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ident-item { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.ident-item > .val {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 34ch;
+}
+
+/* --- 工作区 ------------------------------------------------------------- */
+
+.workspace {
+  display: flex;
+  align-items: stretch;
+  min-height: calc(100vh - 130px);
+}
+
+.tree-pane {
+  flex: 0 0 272px;
+  min-width: 0;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  display: flex; flex-direction: column;
+}
+
+.detail-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+}
+
+@media (max-width: 860px) {
+  .workspace { flex-direction: column; min-height: 0; }
+  .tree-pane {
+    flex: 0 0 auto;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    max-height: 42vh;
+  }
+}
+
+/* ===========================================================================
+   解锁页
+   ======================================================================== */
+
+.unlock-wrap {
+  max-width: 620px;
+  margin-inline: auto;
+  padding-block: var(--sp-6) 96px;
+  display: flex; flex-direction: column; gap: var(--sp-5);
+}
+
+.unlock-head h1 {
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-xl);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+.unlock-head p { margin: 0; color: var(--fg-2); max-width: 52ch; }
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-l);
+  overflow: hidden;
+}
+
+.panel-row {
+  display: flex; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+.panel-row:last-child { border-bottom: none; }
+
+.panel-label {
+  display: flex; flex-direction: column; gap: 3px;
+  flex: 1 1 auto; min-width: 0;
+}
+.panel-label .hint { color: var(--fg-3); font-size: var(--fs-xs); }
+
+.panel-body { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+
+/* 派生路径的存在性指示 */
+.probe {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-family: var(--font-mono); font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.probe-ok   { color: var(--ok); }
+.probe-miss { color: var(--crit); }
+
+/* 密钥文件元数据（明文可读部分） */
+.kdf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: var(--sp-3);
+}
+.kdf-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.kdf-cell .v {
+  font-family: var(--font-mono); font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* 错误区 */
+.alert {
+  display: flex; gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--radius-m);
+  border: 1px solid var(--crit);
+  background: var(--crit-wash);
+}
+.alert-icon { flex: none; color: var(--crit); margin-top: 1px; }
+.alert-body { min-width: 0; flex: 1 1 auto; }
+.alert-title { font-weight: 600; margin-bottom: 2px; }
+.alert-detail { color: var(--fg-2); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.alert-hint {
+  margin-top: var(--sp-2); padding-top: var(--sp-2);
+  border-top: 1px dashed var(--line-2);
+  font-size: var(--fs-xs); color: var(--fg-2);
+}
+.alert-hint strong { color: var(--fg); font-weight: 600; }
+
+/* ===========================================================================
+   对象树
+   ======================================================================== */
+
+.tree-tools {
+  padding: var(--sp-3);
+  border-bottom: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: var(--sp-2);
+}
+
+.tree-scroll { flex: 1 1 auto; overflow: auto; padding: var(--sp-2) 0 var(--sp-5); }
+
+.tree-group { margin-bottom: var(--sp-2); }
+
+.tree-group-head {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%;
+  padding: 5px var(--sp-3);
+  background: none; border: none;
+  cursor: pointer;
+  color: var(--fg-3);
+  text-align: left;
+}
+.tree-group-head:hover { color: var(--fg); }
+.tree-group-head .caret { transition: transform 120ms; flex: none; }
+.tree-group-head[aria-expanded="false"] .caret { transform: rotate(-90deg); }
+.tree-group-head .count {
+  margin-left: auto;
+  font-family: var(--font-mono); font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.tree-item {
+  display: flex; align-items: center; gap: var(--sp-2);
+  width: 100%;
+  padding: 5px var(--sp-3) 5px 26px;
+  background: none; border: none;
+  cursor: pointer;
+  text-align: left;
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+}
+.tree-item:hover { background: var(--surface-2); color: var(--fg); }
+.tree-item[data-state="selected"] {
+  background: var(--brass-wash);
+  color: var(--brass);
+  box-shadow: inset 2px 0 0 var(--brass);
+}
+.tree-item .name {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); font-size: var(--fs-xs);
+}
+.tree-item .rows {
+  flex: none;
+  font-family: var(--font-mono); font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-3);
+}
+.tree-item[data-state="selected"] .rows { color: var(--brass); }
+
+.tree-empty { padding: var(--sp-4) var(--sp-3); color: var(--fg-3); font-size: var(--fs-xs); }
+
+/* ===========================================================================
+   详情区
+   ======================================================================== */
+
+.detail-head {
+  padding: var(--sp-3) var(--sp-4) 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.detail-title {
+  display: flex; align-items: center; gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-3);
+}
+.detail-title h2 {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tabs { display: flex; gap: 2px; }
+.tab {
+  padding: 7px 14px;
+  background: none; border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--fg-2);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+}
+.tab:hover { color: var(--fg); }
+.tab[aria-selected="true"] {
+  color: var(--brass);
+  border-bottom-color: var(--brass);
+  font-weight: 600;
+}
+
+.detail-scroll { flex: 1 1 auto; overflow: auto; }
+
+.section { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+.section + .section { border-top: 1px solid var(--line); }
+.section-head { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+.section-head .spacer { flex: 1 1 auto; }
+
+/* --- 表格通用 ----------------------------------------------------------- */
+
+table.grid {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--fs-xs);
+}
+table.grid th, table.grid td {
+  padding: 6px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+table.grid thead th {
+  position: sticky; top: 0; z-index: 2;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+table.grid thead th .col-type {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  color: var(--fg-3);
+  text-transform: uppercase;
+}
+table.grid tbody tr:hover td { background: var(--surface-2); }
+
+.grid-scroll { overflow: auto; max-height: 58vh; border: 1px solid var(--line); border-radius: var(--radius-m); }
+
+/* 取值呈现 */
+.cell { max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.cell-num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+.cell-null {
+  font-family: var(--font-mono); font-size: var(--fs-micro);
+  letter-spacing: 0.06em; color: var(--fg-3);
+  border: 1px dashed var(--line-2); border-radius: var(--radius-s);
+  padding: 0 5px;
+}
+.cell-blob {
+  font-family: var(--font-mono); font-size: var(--fs-micro);
+  color: var(--info);
+  border: 1px solid var(--info); background: var(--info-wash);
+  border-radius: var(--radius-s); padding: 0 6px;
+  white-space: nowrap;
+}
+.rowidx {
+  font-family: var(--font-mono); font-size: var(--fs-micro);
+  color: var(--fg-3); font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* --- SQL 定义 ----------------------------------------------------------- */
+
+.sql {
+  margin: 0;
+  padding: var(--sp-4);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.7;
+  tab-size: 2;
+}
+.sql .kw   { color: var(--syn-kw); font-weight: 600; }
+.sql .type { color: var(--syn-type); }
+.sql .str  { color: var(--syn-str); }
+.sql .cmt  { color: var(--syn-cmt); font-style: italic; }
+
+/* --- 分页条 ------------------------------------------------------------- */
+
+.pager {
+  display: flex; align-items: center; gap: var(--sp-3);
+  flex-wrap: wrap;
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-size: var(--fs-xs);
+  color: var(--fg-2);
+}
+.pager .spacer { flex: 1 1 auto; }
+.pager select {
+  padding: 4px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-s);
+  font-size: var(--fs-xs);
+}
+
+/* ===========================================================================
+   行详情弹层
+   ======================================================================== */
+
+.scrim {
+  position: fixed; inset: 0;
+  background: rgba(8, 9, 11, 0.62);
+  display: flex; align-items: center; justify-content: center;
+  padding: var(--sp-4);
+  z-index: 60;
+}
+.dialog {
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-pop);
+  width: min(620px, 100%);
+  max-height: 80vh;
+  display: flex; flex-direction: column;
+}
+.dialog-head {
+  display: flex; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+.dialog-head h3 { margin: 0; font-size: var(--fs-md); font-family: var(--font-mono); }
+.dialog-body { overflow: auto; padding: var(--sp-2) 0; }
+
+.kv { display: flex; gap: var(--sp-3); padding: 7px var(--sp-4); border-bottom: 1px solid var(--line); }
+.kv:last-child { border-bottom: none; }
+.kv dt {
+  flex: 0 0 34%; min-width: 0;
+  font-family: var(--font-mono); font-size: var(--fs-xs);
+  color: var(--fg-2); overflow-wrap: anywhere;
+}
+.kv dd {
+  flex: 1 1 auto; min-width: 0; margin: 0;
+  font-size: var(--fs-xs); overflow-wrap: anywhere;
+}
+
+/* ===========================================================================
+   空态 / 加载
+   ======================================================================== */
+
+.empty {
+  display: flex; flex-direction: column; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-6) var(--sp-4);
+  text-align: center; color: var(--fg-3);
+}
+.empty svg { color: var(--line-2); }
+.empty p { margin: 0; max-width: 44ch; font-size: var(--fs-xs); }
+
+.spinner {
+  width: 13px; height: 13px; flex: none;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 700ms linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+
+/* ===========================================================================
+   原型演示控制（仅原型，非产品界面）
+   ======================================================================== */
+
+.proto-bar {
+  position: fixed;
+  left: 50%; transform: translateX(-50%);
+  bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  z-index: 80;
+  display: flex; align-items: center; gap: var(--sp-2);
+  flex-wrap: wrap; justify-content: center;
+  max-width: calc(100% - 32px);
+  padding: 7px 10px;
+  background: var(--surface-2);
+  border: 1px dashed var(--line-2);
+  border-radius: 999px;
+  box-shadow: var(--shadow-pop);
+}
+.proto-bar .tag {
+  font-family: var(--font-mono); font-size: var(--fs-micro);
+  letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--fg-3);
+  padding-inline: var(--sp-1);
+}
+.proto-bar button {
+  padding: 3px 9px;
+  background: transparent;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  color: var(--fg-2);
+  font-size: var(--fs-micro);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.proto-bar button:hover { color: var(--fg); border-color: var(--fg-3); }
+.proto-bar button[data-on="true"] { color: var(--brass); border-color: var(--brass); background: var(--brass-wash); }
+
+.theme-toggle { display: inline-flex; align-items: center; gap: 5px; }
+</style>
+</head>
+<body>
+
+<div class="app">
+
+  <!-- =====================================================================
+       顶部身份条：解锁前只显示产品名与只读承诺；解锁后补上 vault 身份。
+       ================================================================== -->
+  <header class="ident-bar">
+    <div class="ident-mark">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <ellipse cx="12" cy="5.5" rx="7.5" ry="3"/>
+        <path d="M4.5 5.5v13c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-13"/>
+        <path d="M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3"/>
+      </svg>
+      <span>信封数据库查看器</span>
+    </div>
+
+    <span class="badge badge-ok" title="本工具不提供任何写入入口；连接以只读方式打开">
+      <span class="dot"></span>只读
+    </span>
+
+    <span class="ident-spacer"></span>
+
+    <div class="ident-meta" id="identMeta" hidden>
+      <div class="ident-item">
+        <span class="eyebrow">Vault</span>
+        <span class="val" id="identUuid" title="vault_uuid · 与 vault.keys 中持久化的值相同">—</span>
+      </div>
+      <div class="ident-item">
+        <span class="eyebrow">代数</span>
+        <span class="val num" id="identGen" title="仅用于诊断与迁移判断，不用于信任判定">—</span>
+      </div>
+      <div class="ident-item">
+        <span class="eyebrow">文件</span>
+        <span class="val" id="identPath">—</span>
+      </div>
+      <button class="btn" id="btnLock" type="button">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="4" y="10.5" width="16" height="10" rx="2"/>
+          <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/>
+        </svg>
+        锁定
+      </button>
+    </div>
+
+    <button class="btn btn-ghost theme-toggle" id="btnTheme" type="button" aria-label="切换深浅主题">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <circle cx="12" cy="12" r="4.5"/>
+        <path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/>
+      </svg>
+      主题
+    </button>
+  </header>
+
+  <!-- =====================================================================
+       屏幕 1：解锁
+       ================================================================== -->
+  <main id="screenUnlock">
+    <div class="unlock-wrap">
+
+      <div class="unlock-head">
+        <h1>解锁数据库</h1>
+        <p>选择加密的 <code class="mono">.db</code> 文件并输入凭据。密钥文件与数据库同目录、同文件名，只是扩展名不同，因此路径自动派生。</p>
+      </div>
+
+      <!-- 文件与派生路径 -->
+      <div class="panel">
+        <div class="panel-row">
+          <div class="panel-label">
+            <span class="eyebrow">数据库文件</span>
+            <input class="field mono" id="dbPath" type="text"
+                   value="~/vaults/prod.db"
+                   aria-describedby="dbPathHint"
+                   spellcheck="false">
+            <span class="hint" id="dbPathHint">SQLCipher 加密的 SQLite 数据库</span>
+          </div>
+          <button class="btn" id="btnBrowse" type="button">浏览…</button>
+        </div>
+
+        <div class="panel-row">
+          <div class="panel-label">
+            <span class="eyebrow">密钥文件（自动派生）</span>
+            <span class="mono" id="keysPath" style="font-size:var(--fs-sm)">~/vaults/prod.keys</span>
+          </div>
+          <span class="probe probe-ok" id="keysProbe"><span class="dot"></span>已找到</span>
+        </div>
+      </div>
+
+      <!-- 文件浏览器（模拟） -->
+      <div class="panel" id="fileBrowser" hidden>
+        <div class="panel-row"><span class="eyebrow">选择数据库文件</span></div>
+        <div id="fileList" style="display:flex;flex-direction:column"></div>
+      </div>
+
+      <!-- 密钥文件元数据：KDF 参数与槽数量在 vault.keys 里本就是明文，
+           因此解锁前就能如实展示。不含任何密钥材料。 -->
+      <div class="panel" id="keysMeta">
+        <div class="panel-row">
+          <span class="eyebrow">密钥文件元数据</span>
+          <span class="badge">明文可读 · 不含密钥材料</span>
+        </div>
+        <div class="panel-body">
+          <div class="kdf-grid" id="kdfGrid"></div>
+        </div>
+      </div>
+
+      <!-- 凭据 -->
+      <div class="panel">
+        <div class="panel-body">
+          <label class="panel-label" for="credential">
+            <span class="eyebrow">凭据</span>
+          </label>
+          <div style="display:flex;gap:var(--sp-2)">
+            <input class="field" id="credential" type="password"
+                   autocomplete="off" spellcheck="false"
+                   placeholder="密码、恢复码或硬件包装凭据"
+                   style="flex:1 1 auto;min-width:0">
+            <button class="btn" id="btnReveal" type="button" aria-pressed="false">显示</button>
+          </div>
+          <span class="hint" style="color:var(--fg-3);font-size:var(--fs-xs)">
+            三类凭据槽使用同一种包装方式，因此这里只有一个输入框；工具会逐个尝试，界面不会显示命中的是哪一类。
+          </span>
+        </div>
+      </div>
+
+      <!-- 错误区 -->
+      <div id="unlockError"></div>
+
+      <div style="display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap">
+        <button class="btn btn-primary" id="btnUnlock" type="button" style="padding-inline:22px">
+          <span id="unlockBtnLabel">解锁</span>
+        </button>
+        <span class="eyebrow" id="unlockStatus">等待输入</span>
+      </div>
+
+    </div>
+  </main>
+
+  <!-- =====================================================================
+       屏幕 2：浏览
+       ================================================================== -->
+  <div id="screenBrowser" hidden>
+    <div class="workspace">
+
+      <!-- 左：对象树 -->
+      <aside class="tree-pane">
+        <div class="tree-tools">
+          <input class="field" id="treeFilter" type="search"
+                 placeholder="筛选对象…" aria-label="筛选数据库对象" spellcheck="false">
+          <span class="eyebrow" id="treeCount">—</span>
+        </div>
+        <div class="tree-scroll" id="treeScroll" role="tree" aria-label="数据库对象"></div>
+      </aside>
+
+      <!-- 右：定义与数据 -->
+      <section class="detail-pane" id="detailPane">
+        <div class="detail-head">
+          <div class="detail-title">
+            <h2 id="objName">—</h2>
+            <span class="badge" id="objKind">—</span>
+            <span class="badge badge-ok" id="objRows" hidden><span class="dot"></span>—</span>
+          </div>
+          <div class="tabs" role="tablist" aria-label="对象视图">
+            <button class="tab" role="tab" id="tabSchema" aria-selected="true"  aria-controls="paneSchema" type="button">定义</button>
+            <button class="tab" role="tab" id="tabData"   aria-selected="false" aria-controls="paneData"   type="button">数据</button>
+          </div>
+        </div>
+
+        <div class="detail-scroll" id="paneSchema" role="tabpanel" aria-labelledby="tabSchema"></div>
+        <div class="detail-scroll" id="paneData"   role="tabpanel" aria-labelledby="tabData" hidden></div>
+      </section>
+
+    </div>
+  </div>
+
+</div>
+
+<!-- 行详情弹层 -->
+<div class="scrim" id="rowScrim" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="rowDialogTitle">
+    <div class="dialog-head">
+      <h3 id="rowDialogTitle">行</h3>
+      <span class="ident-spacer"></span>
+      <button class="btn btn-ghost" id="rowClose" type="button" aria-label="关闭">关闭</button>
+    </div>
+    <div class="dialog-body" id="rowBody"></div>
+  </div>
+</div>
+
+<!-- =======================================================================
+     原型演示控制 —— 仅用于评审状态机，不属于产品界面。
+     ==================================================================== -->
+<div class="proto-bar" id="protoBar">
+  <span class="tag">原型状态</span>
+  <button type="button" data-scene="ok">正常解锁</button>
+  <button type="button" data-scene="nokeys">缺少密钥文件</button>
+  <button type="button" data-scene="authfail">认证失败</button>
+  <button type="button" data-scene="locked">数据库被占用</button>
+  <button type="button" data-scene="empty">空数据库</button>
+  <button type="button" data-scene="loadfail">读取失败</button>
+</div>
+
+<script>
+"use strict";
+
+/* ===========================================================================
+   模拟数据
+   ---------------------------------------------------------------------------
+   全部为虚构内容，用于演示状态转换与取值呈现，不对应任何真实数据库。
+   ========================================================================= */
+
+/* 确定性伪随机，保证每次打开原型看到同样的行。 */
+function makeRng(seed) {
+  let s = seed >>> 0;
+  return function () {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+const SAMPLE_VAULTS = [
+  { db: "~/vaults/prod.db",   keys: "~/vaults/prod.keys",   exists: true,
+    gen: 3, slots: 3, mem: 19456, iter: 2, lanes: 1 },
+  { db: "~/vaults/notes.db",  keys: "~/vaults/notes.keys",  exists: true,
+    gen: 1, slots: 2, mem: 65536, iter: 3, lanes: 2 },
+  { db: "~/vaults/legacy.db", keys: "~/vaults/legacy.keys", exists: false,
+    gen: 0, slots: 0, mem: 0,     iter: 0, lanes: 0 },
+];
+
+/* 对象清单：表 / 视图 / 索引 / 触发器，对应 sqlite_master 的 type 列。 */
+const OBJECTS = [
+  { name: "audit_log", kind: "table", rows: 48210,
+    sql: "CREATE TABLE audit_log (\n  id          INTEGER PRIMARY KEY,\n  occurred_at TEXT    NOT NULL,\n  actor       TEXT,\n  action      TEXT    NOT NULL,\n  target      TEXT,\n  detail      TEXT\n);\n\nCREATE INDEX idx_audit_log_occurred_at ON audit_log (occurred_at);",
+    columns: [
+      { name: "id",          type: "INTEGER", notnull: true,  pk: true,  dflt: null },
+      { name: "occurred_at", type: "TEXT",    notnull: true,  pk: false, dflt: null },
+      { name: "actor",       type: "TEXT",    notnull: false, pk: false, dflt: null },
+      { name: "action",      type: "TEXT",    notnull: true,  pk: false, dflt: null },
+      { name: "target",      type: "TEXT",    notnull: false, pk: false, dflt: null },
+      { name: "detail",      type: "TEXT",    notnull: false, pk: false, dflt: null },
+    ],
+    indexes: ["idx_audit_log_occurred_at"], fks: [] },
+
+  { name: "documents", kind: "table", rows: 1284,
+    sql: "CREATE TABLE documents (\n  id           INTEGER PRIMARY KEY,\n  title        TEXT    NOT NULL,\n  body         TEXT,\n  blob_payload BLOB,\n  created_at   TEXT    NOT NULL,\n  updated_at   TEXT,\n  archived     INTEGER NOT NULL DEFAULT 0\n);\n\nCREATE INDEX idx_documents_created_at ON documents (created_at);",
+    columns: [
+      { name: "id",           type: "INTEGER", notnull: true,  pk: true,  dflt: null },
+      { name: "title",        type: "TEXT",    notnull: true,  pk: false, dflt: null },
+      { name: "body",         type: "TEXT",    notnull: false, pk: false, dflt: null },
+      { name: "blob_payload", type: "BLOB",    notnull: false, pk: false, dflt: null },
+      { name: "created_at",   type: "TEXT",    notnull: true,  pk: false, dflt: null },
+      { name: "updated_at",   type: "TEXT",    notnull: false, pk: false, dflt: null },
+      { name: "archived",     type: "INTEGER", notnull: true,  pk: false, dflt: "0" },
+    ],
+    indexes: ["idx_documents_created_at"], fks: [] },
+
+  { name: "document_tags", kind: "table", rows: 3062,
+    sql: "CREATE TABLE document_tags (\n  document_id INTEGER NOT NULL REFERENCES documents (id),\n  tag         TEXT    NOT NULL,\n  PRIMARY KEY (document_id, tag)\n);",
+    columns: [
+      { name: "document_id", type: "INTEGER", notnull: true, pk: true,  dflt: null },
+      { name: "tag",         type: "TEXT",    notnull: true, pk: true,  dflt: null },
+    ],
+    indexes: [], fks: [
+      { column: "document_id", refTable: "documents", refColumn: "id", onDelete: "NO ACTION" },
+    ] },
+
+  { name: "tags", kind: "table", rows: 17,
+    sql: "CREATE TABLE tags (\n  id   INTEGER PRIMARY KEY,\n  name TEXT NOT NULL UNIQUE\n);",
+    columns: [
+      { name: "id",   type: "INTEGER", notnull: true, pk: true, dflt: null },
+      { name: "name", type: "TEXT",    notnull: true, pk: false, dflt: null },
+    ],
+    indexes: [], fks: [] },
+
+  { name: "v_document_summary", kind: "view", rows: null,
+    sql: "CREATE VIEW v_document_summary AS\nSELECT d.id,\n       d.title,\n       d.created_at,\n       COUNT(t.tag) AS tag_count\n  FROM documents d\n  LEFT JOIN document_tags t ON t.document_id = d.id\n GROUP BY d.id;",
+    columns: [
+      { name: "id",          type: "INTEGER", notnull: false, pk: false, dflt: null },
+      { name: "title",       type: "TEXT",    notnull: false, pk: false, dflt: null },
+      { name: "created_at",  type: "TEXT",    notnull: false, pk: false, dflt: null },
+      { name: "tag_count",   type: "INTEGER", notnull: false, pk: false, dflt: null },
+    ],
+    indexes: [], fks: [] },
+
+  { name: "idx_documents_created_at", kind: "index", rows: null,
+    sql: "CREATE INDEX idx_documents_created_at ON documents (created_at);",
+    columns: [], indexes: [], fks: [] },
+
+  { name: "idx_audit_log_occurred_at", kind: "index", rows: null,
+    sql: "CREATE INDEX idx_audit_log_occurred_at ON audit_log (occurred_at);",
+    columns: [], indexes: [], fks: [] },
+
+  { name: "trg_documents_touch", kind: "trigger", rows: null,
+    sql: "CREATE TRIGGER trg_documents_touch\nAFTER UPDATE ON documents\nFOR EACH ROW\nBEGIN\n  UPDATE documents SET updated_at = datetime('now') WHERE id = NEW.id;\nEND;",
+    columns: [], indexes: [], fks: [] },
+];
+
+const KIND_LABEL = { table: "表", view: "视图", index: "索引", trigger: "触发器" };
+const GROUP_ORDER = ["table", "view", "index", "trigger"];
+
+const TITLE_POOL = [
+  "季度对账说明", "密钥轮换操作手册", "供应商合同扫描件", "离线备份指引",
+  "数据库迁移记录", "访问审计报告", "字段脱敏规则", "恢复码保管约定",
+  "归档策略草案", "实例锁排查笔记", "SQLCipher 版本对照", "空库初始化脚本",
+];
+const ACTOR_POOL = ["ops-1", "ops-2", "auditor", null, "system"];
+const ACTION_POOL = ["vault.unlock", "vault.lock", "schema.read", "export.csv", "key.rotate"];
+const TAG_POOL = ["重要", "待复核", "已归档", "法务", "财务", "工程"];
+
+/* 生成一张表的模拟行。NULL 与 BLOB 刻意混入，用来检验取值呈现。 */
+function buildRows(obj, count) {
+  const rng = makeRng(obj.name.length * 7919 + 13);
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const row = {};
+    for (const col of obj.columns) {
+      switch (col.name) {
+        case "id": case "document_id": row[col.name] = 1000 + i; break;
+        case "title":                  row[col.name] = TITLE_POOL[Math.floor(rng() * TITLE_POOL.length)]; break;
+        case "body":
+          /* 约 1/8 为 NULL，其余为长度不等的文本，用来暴露截断行为 */
+          row[col.name] = rng() < 0.125 ? null
+            : "第 " + (i + 1) + " 条记录。" + "本字段可能很长，需要截断并在行详情里看全文。".repeat(1 + Math.floor(rng() * 4));
+          break;
+        case "blob_payload":
+          row[col.name] = rng() < 0.5 ? null : 2048 + Math.floor(rng() * 60000);
+          break;
+        case "occurred_at": case "created_at": case "updated_at":
+          row[col.name] = "2026-" + String(1 + Math.floor(rng() * 12)).padStart(2, "0") + "-"
+                        + String(1 + Math.floor(rng() * 28)).padStart(2, "0") + "T"
+                        + String(Math.floor(rng() * 24)).padStart(2, "0") + ":"
+                        + String(Math.floor(rng() * 60)).padStart(2, "0") + ":00Z";
+          break;
+        case "actor":  row[col.name] = ACTOR_POOL[Math.floor(rng() * ACTOR_POOL.length)]; break;
+        case "action": row[col.name] = ACTION_POOL[Math.floor(rng() * ACTION_POOL.length)]; break;
+        case "target": row[col.name] = rng() < 0.3 ? null : "documents/" + (1000 + Math.floor(rng() * 200)); break;
+        case "detail": row[col.name] = rng() < 0.6 ? null : JSON.stringify({ ok: rng() < 0.8, ms: Math.floor(rng() * 900) }); break;
+        case "tag":    row[col.name] = TAG_POOL[Math.floor(rng() * TAG_POOL.length)]; break;
+        case "name":   row[col.name] = TAG_POOL[i % TAG_POOL.length]; break;
+        case "archived": row[col.name] = rng() < 0.25 ? 1 : 0; break;
+        case "tag_count": row[col.name] = Math.floor(rng() * 6); break;
+        default: row[col.name] = null;
+      }
+    }
+    out.push(row);
+  }
+  return out;
+}
+
+const ROW_CACHE = new Map();
+function rowsFor(obj) {
+  if (!ROW_CACHE.has(obj.name)) ROW_CACHE.set(obj.name, buildRows(obj, Math.min(obj.rows || 0, 400)));
+  return ROW_CACHE.get(obj.name);
+}
+
+/* ===========================================================================
+   状态
+   ========================================================================= */
+
+const state = {
+  screen: "unlock",
+  unlockPhase: "idle",          /* idle | unlocking | error */
+  vault: null,
+  selected: null,
+  tab: "schema",
+  page: 1,
+  pageSize: 50,
+  filter: "",
+  collapsed: new Set(),
+  scene: "ok",
+};
+
+const $ = (id) => document.getElementById(id);
+
+/* ===========================================================================
+   解锁页
+   ========================================================================= */
+
+function deriveKeysPath(dbPath) {
+  /* 与 src/bin/sev.rs 的 keys_path_for() 同一条规则：同目录、同 stem，
+     只换扩展名。页面不自己猜第二条规则。 */
+  const i = dbPath.lastIndexOf(".");
+  const slash = Math.max(dbPath.lastIndexOf("/"), dbPath.lastIndexOf("\\"));
+  if (i > slash && i > 0) return dbPath.slice(0, i) + ".keys";
+  return dbPath + ".keys";
+}
+
+function findVault(dbPath) {
+  return SAMPLE_VAULTS.find((v) => v.db === dbPath) || null;
+}
+
+function renderKeysProbe() {
+  const dbPath = $("dbPath").value.trim();
+  $("keysPath").textContent = deriveKeysPath(dbPath);
+
+  const v = findVault(dbPath);
+  const probe = $("keysProbe");
+  const meta = $("keysMeta");
+
+  if (!v) {
+    /* 路径不在样例清单里：不假装知道结果，显示为未确认 */
+    probe.className = "probe";
+    probe.style.color = "var(--fg-3)";
+    probe.innerHTML = '<span class="dot"></span>未确认';
+    meta.hidden = true;
+    return;
+  }
+
+  probe.style.color = "";
+  if (v.exists) {
+    probe.className = "probe probe-ok";
+    probe.innerHTML = '<span class="dot"></span>已找到';
+    meta.hidden = false;
+    renderKdfMeta(v);
+  } else {
+    probe.className = "probe probe-miss";
+    probe.innerHTML = '<span class="dot"></span>未找到';
+    meta.hidden = true;
+  }
+}
+
+function renderKdfMeta(v) {
+  /* KDF 参数在 vault.keys 里是明文（规范 §3），所以解锁前可如实展示。
+     generation 明确标注为「仅诊断」——规范 §5 禁止仅凭它判断文件可信。 */
+  const cells = [
+    ["KDF", "Argon2id"],
+    ["内存", v.mem ? (v.mem / 1024) + " MiB" : "—"],
+    ["迭代", v.iter || "—"],
+    ["并行道数", v.lanes || "—"],
+    ["凭据槽", v.slots + " 个"],
+    ["代数", v.gen + " · 仅诊断"],
+  ];
+  $("kdfGrid").innerHTML = cells.map(([k, val]) =>
+    '<div class="kdf-cell"><span class="eyebrow">' + k + '</span>' +
+    '<span class="v">' + val + "</span></div>"
+  ).join("");
+}
+
+const ERRORS = {
+  nokeys: {
+    title: "找不到密钥文件",
+    detail: "NotFound · 密钥文件不存在",
+    hint: "信封加密需要数据库与密钥文件成对存在。若密钥文件丢失或改名，<strong>无法通过重试恢复</strong>——请确认文件位置，或用恢复码走重建流程。",
+  },
+  authfail: {
+    title: "没有凭据槽能被解开",
+    detail: "AuthenticationFailed",
+    /* 这条文案是设计约束，不是措辞偏好：后端刻意不区分「凭据错」与
+       「文件损坏/被篡改」（vault.rs §7 B3）。界面若断言「密码错误」，
+       就等于把后端拒绝提供的信息补了回来。 */
+    hint: "本工具<strong>不会提示是凭据不对还是文件被改动过</strong>——这两种情况在实现上被折叠为同一个错误，以避免向攻击者区分二者。请自行核对凭据与文件完整性。",
+  },
+  locked: {
+    title: "数据库已被另一个实例占用",
+    detail: "InstanceLock 获取失败",
+    hint: "同一时刻只允许一个实例解锁该数据库。请关闭其它窗口后重试。",
+  },
+};
+
+function showError(key) {
+  const box = $("unlockError");
+  const e = ERRORS[key];
+  if (!e) { box.innerHTML = ""; return; }
+  box.innerHTML =
+    '<div class="alert" role="alert">' +
+      '<span class="alert-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></svg></span>' +
+      '<div class="alert-body">' +
+        '<div class="alert-title">' + e.title + "</div>" +
+        '<div class="alert-detail mono">' + e.detail + "</div>" +
+        '<div class="alert-hint">' + e.hint + "</div>" +
+      "</div>" +
+    "</div>";
+}
+
+function setUnlockPhase(phase) {
+  state.unlockPhase = phase;
+  const btn = $("btnUnlock");
+  const label = $("unlockBtnLabel");
+  const status = $("unlockStatus");
+  const spin = $("unlockSpin");
+  if (spin) spin.remove();
+
+  if (phase === "unlocking") {
+    btn.disabled = true;
+    btn.insertAdjacentHTML("afterbegin", '<span class="spinner" id="unlockSpin"></span>');
+    label.textContent = "正在解开密钥文件…";
+    status.textContent = "Argon2id 派生中，请勿关闭窗口";
+  } else {
+    btn.disabled = false;
+    label.textContent = "解锁";
+    status.textContent = phase === "error" ? "解锁失败" : "等待输入";
+  }
+}
+
+function doUnlock() {
+  if (state.unlockPhase === "unlocking") return;
+  showError(null);
+  setUnlockPhase("unlocking");
+
+  const dbPath = $("dbPath").value.trim();
+  const v = findVault(dbPath);
+
+  window.setTimeout(() => {
+    let fail = state.scene;
+    if (fail === "ok" && v && !v.exists) fail = "nokeys";
+
+    if (fail !== "ok") {
+      setUnlockPhase("error");
+      showError(fail);
+      return;
+    }
+
+    setUnlockPhase("idle");
+    state.vault = v || {
+      db: dbPath, keys: deriveKeysPath(dbPath),
+      gen: 1, slots: 2, mem: 19456, iter: 2, lanes: 1,
+    };
+    enterBrowser();
+  }, 900);
+}
+
+/* ===========================================================================
+   浏览页
+   ========================================================================= */
+
+function enterBrowser() {
+  state.screen = "browser";
+  $("screenUnlock").hidden = true;
+  $("screenBrowser").hidden = false;
+  $("identMeta").hidden = false;
+
+  /* vault_uuid 是 16 字节，按 8-4-4-4-12 分组显示，便于与密钥文件核对 */
+  const rng = makeRng(20261224);
+  let hex = "";
+  for (let i = 0; i < 16; i++) hex += Math.floor(rng() * 256).toString(16).padStart(2, "0");
+  $("identUuid").textContent =
+    hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" +
+    hex.slice(16, 20) + "-" + hex.slice(20, 32);
+  $("identGen").textContent = String(state.vault.gen);
+  $("identPath").textContent = state.vault.db;
+  $("identPath").title = state.vault.db;
+
+  renderTree();
+  selectObject(state.scene === "empty" ? null : OBJECTS[1]);
+}
+
+function exitToUnlock() {
+  state.screen = "unlock";
+  state.vault = null;
+  state.selected = null;
+  $("screenBrowser").hidden = true;
+  $("screenUnlock").hidden = false;
+  $("identMeta").hidden = true;
+  showError(null);
+  setUnlockPhase("idle");
+}
+
+function visibleObjects() {
+  const q = state.filter.trim().toLowerCase();
+  if (!q) return OBJECTS;
+  return OBJECTS.filter((o) => o.name.toLowerCase().includes(q));
+}
+
+function renderTree() {
+  const scroll = $("treeScroll");
+  const objs = visibleObjects();
+
+  $("treeCount").textContent = objs.length + " / " + OBJECTS.length + " 个对象";
+
+  if (!objs.length) {
+    scroll.innerHTML = '<div class="tree-empty">没有匹配的对象。</div>';
+    return;
+  }
+
+  let html = "";
+  for (const kind of GROUP_ORDER) {
+    const group = objs.filter((o) => o.kind === kind);
+    if (!group.length) continue;
+
+    const collapsed = state.collapsed.has(kind);
+    html +=
+      '<div class="tree-group">' +
+        '<button class="tree-group-head" type="button" data-group="' + kind + '"' +
+          ' aria-expanded="' + (!collapsed) + '">' +
+          '<svg class="caret" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M6 9l6 6 6-6"/></svg>' +
+          '<span class="eyebrow">' + KIND_LABEL[kind] + "</span>" +
+          '<span class="count num">' + group.length + "</span>" +
+        "</button>";
+
+    if (!collapsed) {
+      for (const o of group) {
+        const sel = state.selected && state.selected.name === o.name;
+        const rows = o.rows === null ? "" :
+          '<span class="rows num">' + o.rows.toLocaleString("en-US") + "</span>";
+        html +=
+          '<button class="tree-item" type="button" role="treeitem" tabindex="0"' +
+            ' data-obj="' + o.name + '"' +
+            ' data-state="' + (sel ? "selected" : "default") + '"' +
+            ' aria-selected="' + (!!sel) + '">' +
+            '<span class="name">' + o.name + "</span>" + rows +
+          "</button>";
+      }
+    }
+    html += "</div>";
+  }
+  scroll.innerHTML = html;
+}
+
+function selectObject(obj) {
+  state.selected = obj;
+  state.page = 1;
+  state.tab = "schema";
+  renderTree();
+
+  const paneSchema = $("paneSchema");
+  const paneData = $("paneData");
+
+  if (!obj) {
+    $("objName").textContent = "（空数据库）";
+    $("objKind").textContent = "无对象";
+    $("objRows").hidden = true;
+    paneSchema.innerHTML =
+      '<div class="empty">' +
+        '<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="12" cy="5.5" rx="7.5" ry="3"/><path d="M4.5 5.5v13c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-13"/></svg>' +
+        "<strong>这个数据库里没有任何表和视图</strong>" +
+        '<p>数据库能正常解锁，但 <code class="mono">sqlite_master</code> 里没有用户对象。可能是刚初始化的空库。</p>' +
+      "</div>";
+    paneData.hidden = true;
+    paneSchema.hidden = false;
+    $("tabSchema").setAttribute("aria-selected", "true");
+    $("tabData").setAttribute("aria-selected", "false");
+    return;
+  }
+
+  $("objName").textContent = obj.name;
+  $("objKind").textContent = KIND_LABEL[obj.kind];
+  $("objRows").hidden = obj.rows === null;
+  if (obj.rows !== null) {
+    $("objRows").innerHTML = '<span class="dot"></span>' + obj.rows.toLocaleString("en-US") + " 行";
+  }
+
+  const hasData = obj.kind === "table" || obj.kind === "view";
+  $("tabData").disabled = !hasData;
+  $("tabData").style.opacity = hasData ? "" : "0.4";
+  $("tabData").title = hasData ? "" : KIND_LABEL[obj.kind] + "没有可直接浏览的数据";
+
+  renderSchema(obj);
+  if (hasData) renderData(obj);
+
+  paneSchema.hidden = state.tab !== "schema";
+  paneData.hidden = state.tab !== "data";
+  $("tabSchema").setAttribute("aria-selected", String(state.tab === "schema"));
+  $("tabData").setAttribute("aria-selected", String(state.tab === "data"));
+}
+
+/* --- 定义页 ------------------------------------------------------------- */
+
+const SQL_KEYWORDS = new Set([
+  "CREATE", "TABLE", "VIEW", "INDEX", "TRIGGER", "PRIMARY", "KEY", "NOT", "NULL",
+  "DEFAULT", "UNIQUE", "REFERENCES", "ON", "DELETE", "UPDATE", "INSERT", "AFTER",
+  "FOR", "EACH", "ROW", "BEGIN", "END", "SELECT", "FROM", "LEFT", "JOIN", "WHERE",
+  "GROUP", "BY", "AS", "AND", "OR", "ORDER", "LIMIT", "IF", "EXISTS", "SET", "NEW",
+  "COUNT", "DATETIME", "NOW",
+]);
+const SQL_TYPES = new Set(["INTEGER", "TEXT", "BLOB", "REAL", "NUMERIC"]);
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function highlightSql(sql) {
+  return esc(sql)
+    .replace(/'[^']*'/g, (m) => '<span class="str">' + m + "</span>")
+    .replace(/--[^\n]*/g, (m) => '<span class="cmt">' + m + "</span>")
+    .replace(/\b([A-Za-z_]+)\b/g, (m, w) => {
+      const up = w.toUpperCase();
+      if (SQL_KEYWORDS.has(up)) return '<span class="kw">' + w + "</span>";
+      if (SQL_TYPES.has(up))    return '<span class="type">' + w + "</span>";
+      return w;
+    });
+}
+
+function renderSchema(obj) {
+  let html = '<div class="section">';
+  html += '<div class="section-head"><span class="eyebrow">建表语句 · sqlite_master.sql</span></div>';
+  html += '<pre class="sql">' + highlightSql(obj.sql) + "</pre>";
+  html += "</div>";
+
+  if (obj.columns.length) {
+    html += '<div class="section"><div class="section-head"><span class="eyebrow">列</span></div>';
+    html += '<div class="grid-scroll"><table class="grid"><thead><tr>' +
+      "<th>名称</th><th>类型</th><th>约束</th><th>默认值</th>" +
+      "</tr></thead><tbody>";
+    for (const c of obj.columns) {
+      const flags = [];
+      if (c.pk) flags.push('<span class="badge badge-brass">主键</span>');
+      if (c.notnull) flags.push('<span class="badge">NOT NULL</span>');
+      html += "<tr><td class=\"mono\">" + esc(c.name) + "</td>" +
+        '<td class="mono" style="color:var(--syn-type)">' + esc(c.type) + "</td>" +
+        "<td>" + (flags.join(" ") || '<span style="color:var(--fg-3)">—</span>') + "</td>" +
+        '<td class="mono">' + (c.dflt === null ? '<span style="color:var(--fg-3)">—</span>' : esc(c.dflt)) + "</td></tr>";
+    }
+    html += "</tbody></table></div></div>";
+  }
+
+  if (obj.fks.length) {
+    html += '<div class="section"><div class="section-head"><span class="eyebrow">外键</span></div>';
+    html += '<div class="grid-scroll"><table class="grid"><thead><tr>' +
+      "<th>列</th><th>引用</th><th>ON DELETE</th></tr></thead><tbody>";
+    for (const fk of obj.fks) {
+      html += "<tr><td class=\"mono\">" + esc(fk.column) + "</td>" +
+        '<td class="mono">' + esc(fk.refTable) + "(" + esc(fk.refColumn) + ")</td>" +
+        '<td class="mono">' + esc(fk.onDelete) + "</td></tr>";
+    }
+    html += "</tbody></table></div></div>";
+  }
+
+  if (obj.indexes.length) {
+    html += '<div class="section"><div class="section-head"><span class="eyebrow">索引</span></div><div>';
+    html += obj.indexes.map((i) => '<span class="badge mono">' + esc(i) + "</span>").join(" ");
+    html += "</div></div>";
+  }
+
+  $("paneSchema").innerHTML = html;
+}
+
+/* --- 数据页 ------------------------------------------------------------- */
+
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function renderCell(col, value) {
+  if (value === null || value === undefined) return '<span class="cell-null">NULL</span>';
+  if (col.type === "BLOB") return '<span class="cell-blob">BLOB · ' + fmtSize(value) + "</span>";
+  if (col.type === "INTEGER" || col.type === "REAL") {
+    return '<span class="cell cell-num num">' + esc(value) + "</span>";
+  }
+  return '<span class="cell" title="' + esc(value).replace(/"/g, "&quot;") + '">' + esc(value) + "</span>";
+}
+
+function renderData(obj) {
+  if (state.scene === "loadfail") {
+    $("paneData").innerHTML =
+      '<div class="section"><div class="alert" role="alert">' +
+        '<span class="alert-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></svg></span>' +
+        '<div class="alert-body"><div class="alert-title">读取数据失败</div>' +
+        '<div class="alert-detail mono">SqliteError: database is locked</div>' +
+        '<div class="alert-hint">数据库在解锁后被其它进程改写。<strong>只读连接不会自动重试</strong>——请锁定后重新解锁，以取得一致快照。</div>' +
+        "</div></div></div>";
+    return;
+  }
+
+  const all = rowsFor(obj);
+  const q = state.filter.trim().toLowerCase();
+  const filtered = q
+    ? all.filter((r) => obj.columns.some((c) => String(r[c.name] ?? "").toLowerCase().includes(q)))
+    : all;
+
+  const total = obj.rows === null ? filtered.length : obj.rows;
+  const pages = Math.max(1, Math.ceil(total / state.pageSize));
+  if (state.page > pages) state.page = pages;
+
+  const start = (state.page - 1) * state.pageSize;
+  const slice = filtered.slice(start, start + state.pageSize);
+
+  let html = '<div class="section" style="padding-bottom:0">';
+  html += '<div class="section-head">' +
+    '<span class="eyebrow">取值 · 只读</span>' +
+    '<span class="spacer"></span>' +
+    '<span class="eyebrow">行数按需统计，不在打开表时自动执行</span>' +
+    "</div>";
+
+  if (!slice.length) {
+    html += '<div class="empty"><strong>没有匹配的行</strong>' +
+      "<p>当前筛选条件下没有结果。清空筛选可看全部 " + total.toLocaleString("en-US") + " 行。</p></div>";
+  } else {
+    html += '<div class="grid-scroll"><table class="grid"><thead><tr>' +
+      '<th style="width:1%"><span class="col-type">#</span></th>' +
+      obj.columns.map((c) =>
+        "<th>" + esc(c.name) + '<span class="col-type">' + esc(c.type) + "</span></th>").join("") +
+      "</tr></thead><tbody>";
+
+    slice.forEach((row, i) => {
+      html += '<tr data-row="' + (start + i) + '" tabindex="0">';
+      html += '<td class="rowidx">' + (start + i + 1) + "</td>";
+      for (const c of obj.columns) html += "<td>" + renderCell(c, row[c.name]) + "</td>";
+      html += "</tr>";
+    });
+    html += "</tbody></table></div>";
+  }
+
+  html += "</div>";
+
+  html +=
+    '<div class="pager">' +
+      '<span>第 <strong class="num">' + (start + 1) + "</strong> – <strong class=\"num\">" +
+        Math.min(start + state.pageSize, total) + "</strong> 行，共 <strong class=\"num\">" +
+        total.toLocaleString("en-US") + "</strong> 行</span>" +
+      '<span class="spacer"></span>' +
+      "<label>每页 <select id=\"pageSize\">" +
+        [25, 50, 100, 200].map((n) =>
+          '<option value="' + n + '"' + (n === state.pageSize ? " selected" : "") + ">" + n + "</option>").join("") +
+      "</select></label>" +
+      '<button class="btn btn-ghost" id="pagePrev" type="button"' + (state.page <= 1 ? " disabled" : "") + ">上一页</button>" +
+      '<span class="num">' + state.page + " / " + pages + "</span>" +
+      '<button class="btn btn-ghost" id="pageNext" type="button"' + (state.page >= pages ? " disabled" : "") + ">下一页</button>" +
+    "</div>";
+
+  $("paneData").innerHTML = html;
+}
+
+/* --- 行详情 ------------------------------------------------------------- */
+
+function openRowDetail(index) {
+  const obj = state.selected;
+  if (!obj) return;
+  const row = rowsFor(obj)[index];
+  if (!row) return;
+
+  $("rowDialogTitle").textContent = obj.name + " · 第 " + (index + 1) + " 行";
+  $("rowBody").innerHTML =
+    '<dl style="margin:0">' +
+    obj.columns.map((c) => {
+      const v = row[c.name];
+      let shown;
+      if (v === null || v === undefined) shown = '<span class="cell-null">NULL</span>';
+      else if (c.type === "BLOB") {
+        shown = '<span class="cell-blob">BLOB · ' + fmtSize(v) + "</span> " +
+                '<span style="color:var(--fg-3)">二进制内容不在网格里展开</span>';
+      } else shown = esc(v);
+      return '<div class="kv"><dt>' + esc(c.name) +
+        ' <span style="color:var(--fg-3)">' + esc(c.type) + "</span></dt>" +
+        '<dd class="mono">' + shown + "</dd></div>";
+    }).join("") +
+    "</dl>";
+
+  $("rowScrim").hidden = false;
+  $("rowClose").focus();
+}
+
+function closeRowDetail() {
+  $("rowScrim").hidden = true;
+}
+
+/* ===========================================================================
+   事件
+   ========================================================================= */
+
+$("dbPath").addEventListener("input", renderKeysProbe);
+
+$("btnBrowse").addEventListener("click", () => {
+  const box = $("fileBrowser");
+  box.hidden = !box.hidden;
+  if (box.hidden) return;
+  $("fileList").innerHTML = SAMPLE_VAULTS.map((v) =>
+    '<button class="tree-item" type="button" data-pick="' + esc(v.db) + '"' +
+      ' style="padding-left:var(--sp-4)">' +
+      '<span class="name">' + esc(v.db) + "</span>" +
+      (v.exists ? "" : '<span class="badge badge-crit">缺密钥文件</span>') +
+    "</button>").join("");
+});
+
+$("fileList").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-pick]");
+  if (!btn) return;
+  $("dbPath").value = btn.dataset.pick;
+  $("fileBrowser").hidden = true;
+  renderKeysProbe();
+});
+
+$("btnReveal").addEventListener("click", () => {
+  const input = $("credential");
+  const showing = input.type === "text";
+  input.type = showing ? "password" : "text";
+  $("btnReveal").textContent = showing ? "显示" : "隐藏";
+  $("btnReveal").setAttribute("aria-pressed", String(!showing));
+});
+
+$("btnUnlock").addEventListener("click", doUnlock);
+$("credential").addEventListener("keydown", (e) => { if (e.key === "Enter") doUnlock(); });
+$("btnLock").addEventListener("click", exitToUnlock);
+
+$("treeFilter").addEventListener("input", (e) => {
+  state.filter = e.target.value;
+  renderTree();
+  if (state.selected && (state.selected.kind === "table" || state.selected.kind === "view")) {
+    renderData(state.selected);
+  }
+});
+
+$("treeScroll").addEventListener("click", (e) => {
+  const head = e.target.closest("[data-group]");
+  if (head) {
+    const g = head.dataset.group;
+    if (state.collapsed.has(g)) state.collapsed.delete(g); else state.collapsed.add(g);
+    renderTree();
+    return;
+  }
+  const item = e.target.closest("[data-obj]");
+  if (!item) return;
+  const obj = OBJECTS.find((o) => o.name === item.dataset.obj);
+  if (obj) selectObject(obj);
+});
+
+/* 键盘：上下移动选择，回车确认 */
+$("treeScroll").addEventListener("keydown", (e) => {
+  const items = Array.from($("treeScroll").querySelectorAll("[data-obj]"));
+  if (!items.length) return;
+  const cur = items.findIndex((el) => el.dataset.obj === (state.selected && state.selected.name));
+
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const next = e.key === "ArrowDown" ? Math.min(cur + 1, items.length - 1) : Math.max(cur - 1, 0);
+    const obj = OBJECTS.find((o) => o.name === items[next].dataset.obj);
+    if (obj) selectObject(obj);
+    const again = $("treeScroll").querySelector('[data-obj="' + CSS.escape(items[next].dataset.obj) + '"]');
+    if (again) again.focus();
+  } else if (e.key === "Enter" && cur >= 0) {
+    e.preventDefault();
+    items[cur].click();
+  }
+});
+
+function setTab(tab) {
+  state.tab = tab;
+  $("tabSchema").setAttribute("aria-selected", String(tab === "schema"));
+  $("tabData").setAttribute("aria-selected", String(tab === "data"));
+  $("paneSchema").hidden = tab !== "schema";
+  $("paneData").hidden = tab !== "data";
+}
+$("tabSchema").addEventListener("click", () => setTab("schema"));
+$("tabData").addEventListener("click", () => { if (!$("tabData").disabled) setTab("data"); });
+
+$("paneData").addEventListener("change", (e) => {
+  if (e.target.id === "pageSize") {
+    state.pageSize = Number(e.target.value);
+    state.page = 1;
+    renderData(state.selected);
+  }
+});
+$("paneData").addEventListener("click", (e) => {
+  if (e.target.id === "pagePrev" && state.page > 1) { state.page--; renderData(state.selected); }
+  else if (e.target.id === "pageNext") { state.page++; renderData(state.selected); }
+  const tr = e.target.closest("tr[data-row]");
+  if (tr) openRowDetail(Number(tr.dataset.row));
+});
+$("paneData").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const tr = e.target.closest("tr[data-row]");
+  if (tr) { e.preventDefault(); openRowDetail(Number(tr.dataset.row)); }
+});
+
+$("rowClose").addEventListener("click", closeRowDetail);
+$("rowScrim").addEventListener("click", (e) => { if (e.target === $("rowScrim")) closeRowDetail(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("rowScrim").hidden) closeRowDetail();
+});
+
+/* --- 主题 --------------------------------------------------------------- */
+
+$("btnTheme").addEventListener("click", () => {
+  const root = document.documentElement;
+  const now = root.getAttribute("data-theme");
+  const isDark = now ? now === "dark"
+    : window.matchMedia("(prefers-color-scheme: dark)").matches;
+  root.setAttribute("data-theme", isDark ? "light" : "dark");
+});
+
+/* --- 原型控制条 ----------------------------------------------------------- */
+
+$("protoBar").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-scene]");
+  if (!btn) return;
+  state.scene = btn.dataset.scene;
+  for (const b of $("protoBar").querySelectorAll("[data-scene]")) {
+    b.dataset.on = String(b === btn);
+  }
+
+  /* 从浏览态跳场景时先退回解锁页，再按场景走一遍真实流程 */
+  exitToUnlock();
+
+  if (state.scene === "nokeys") {
+    $("dbPath").value = SAMPLE_VAULTS[2].db;
+    renderKeysProbe();
+  }
+  if (state.scene !== "ok") doUnlock();
+});
+
+/* --- 启动 ---------------------------------------------------------------- */
+
+renderKeysProbe();
+</script>
+
+</body>
+</html>

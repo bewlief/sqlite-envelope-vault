@@ -10,12 +10,29 @@ bash scripts/check.sh          # 快档：fmt + clippy×2 + doc（约 1 秒）
 bash scripts/check.sh --full   # 全档：加 test×2 + demo + sev -help（2-4 分钟）
 ```
 
+> ⚠️ **`vault-viewer` 客户端不在这些命令的覆盖范围内。**
+> 根 `Cargo.toml` 设了 `default-members = ["."]`，所以在根目录跑
+> `cargo test` / `cargo clippy` 都**只作用于信封加密库本身**。
+>
+> 这是有意的：客户端的改动不该有机会弄红库的 CI。代价是客户端有自己
+> 一条门禁，改它之后要显式跑：
+>
+> ```bash
+> cargo clippy -p vault-viewer --all-targets -- -D warnings
+> cargo test   -p vault-viewer
+> ```
+>
+> 共享 `target/` 由 workspace 保证，所以客户端不会重编 vendored OpenSSL。
+
 - pre-commit 钩子只跑**快档**；安装：
   `ln -sf ../../scripts/pre-commit .git/hooks/pre-commit`。
 - 工单关闭/发布前跑**全档**。
 - **测试数字不要手抄进文档**：以 `scripts/check.sh --full` 的实时输出为准。
-  最近一次（2026-12-24，macOS / rustc 1.99.1）：**275 passed / 0 failed**
-  （含 3 个 doctest）。
+  最近一次（2026-12-25，macOS / rustc 1.99.1，本地 `cargo test`）：
+  **286 passed / 0 failed**（含 3 个 doctest）。
+  ⚠️ 这一轮**只在 macOS 本地跑过**。新增的只读路径尚未在 Linux CI 上验证；
+  下方 §CI 与 `DEVELOPMENT.md` 里那条 275/275 绑定的是 2026-12-24 的
+  run 51488857962，**不含本轮改动**，不能当作当前状态的证据。
 - ⚠️ `cargo test` **默认包含 doctest**，所以给公开 API 加示例会直接增加
   门禁耗时。当前 `Vault::create` 那个端到端示例要跑 3 次 Argon2id
   （64 MiB / 轮），单它一条约 **7 秒**；`--full` 跑两轮 test 就是约 14 秒。
@@ -30,6 +47,7 @@ bash scripts/check.sh --full   # 全档：加 test×2 + demo + sev -help（2-4 �
 | 原子更新 | `tests/keys_store_atomic.rs` | 写入/回读/rename/权限/陈旧临时文件清理 |
 | 连接/身份 | `tests/db_connection.rs` | Raw Key、`vault_identity`、错误映射、Debug |
 | 生命周期 | `tests/vault_lifecycle.rs`、`vault_rotation.rs`、`vault_instance_lock.rs` | create/unlock/轮换/锁/失败副作用 |
+| 只读路径 | `tests/db_read_only.rs`、`vault_read_only.rs` | `READ_ONLY` 真的拦住写入与 DDL、只读不成身份/Raw Key 旁路、只读句柄拒绝凭据轮换且 `vault.keys` 字节不变、门禁不波及读写路径 |
 | SQLCipher | `tests/sqlcipher_integration.rs`、`sqlcipher_sidecar_leak.rs` | cipher_version、plain sqlite、侧车明文 |
 | CLI 契约 | `tests/sev_cli.rs`、`sev_cli_contract.rs` | create/退出码/弱口令/参数/披露/空格参数 |
 | CLI 输出 | `tests/sev_cli_output.rs` | CSV/JSON schema、零行、无列 `[]`、路径身份、半成品提示、触发器、多结果集拒绝 |
